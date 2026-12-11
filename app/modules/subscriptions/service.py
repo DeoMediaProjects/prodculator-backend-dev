@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import redis as sync_redis
+import stripe
 
 from app.core.config import Settings
 from app.core.database_client import DatabaseClient
@@ -219,6 +220,49 @@ class SubscriptionService:
             {"pending_plan": None, "stripe_schedule_id": None}
         ).eq("id", subscription["id"]).execute()
         return {"cancelled": True}
+
+    def get_account_billing(
+        self, user_id: str, subscription: dict | None, stripe_service: StripeService,
+    ) -> dict | None:
+        if not subscription:
+            # The current plan lookup excludes ended subscriptions.
+            result = (
+                self.supabase.table("subscriptions")
+                .select("id")
+                .eq("user_id", user_id)
+                .in_("status", ["canceled", "cancelled"])
+                .limit(1)
+                .execute()
+            )
+            return {"state": "cancelled"} if result.data else None
+
+        subscription_id = subscription.get("stripe_subscription_id")
+        if not subscription_id:
+            return None
+
+        try:
+            stripe_subscription = stripe_service.get_subscription(subscription_id)
+        except stripe.StripeError:
+            logger.warning("Could not verify account billing state with Stripe", exc_info=True)
+            return None
+
+        status = stripe_subscription.get("status")
+        if status == "canceled":
+            return {"state": "cancelled"}
+
+        items = stripe_subscription.get("items", {}).get("data") or []
+        period_end = stripe_subscription.get("current_period_end")
+        if not period_end and items:
+            period_end = items[0].get("current_period_end")
+
+        cancel_at = stripe_subscription.get("cancel_at")
+        if cancel_at or stripe_subscription.get("cancel_at_period_end"):
+            return {"state": "ending", "date": cancel_at or period_end}
+        if status == "past_due":
+            return {"state": "overdue"}
+        if status in ("active", "trialing") and period_end:
+            return {"state": "renewing", "date": period_end}
+        return None
 
     def get_current(self, user_id: str, current_plan: str) -> dict:
         """Bundle every field the frontend needs to render plan UI."""

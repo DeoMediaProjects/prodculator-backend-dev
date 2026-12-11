@@ -365,6 +365,9 @@ class StripeService:
             "hosted_invoice_url": hosted_url,
         }
 
+    def get_subscription(self, subscription_id: str) -> dict:
+        return stripe.Subscription.retrieve(subscription_id).to_dict()
+
     def cancel_subscription(self, subscription_id: str) -> None:
         """Cancel a Stripe subscription at period end."""
         stripe.Subscription.modify(subscription_id, cancel_at_period_end=True)

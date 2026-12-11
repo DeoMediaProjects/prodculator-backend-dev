@@ -1,5 +1,8 @@
 """Integration tests for the native plan-change endpoints (Phase 1)."""
 
+import pytest
+import stripe
+
 from app.core.config import get_settings
 from app.core.dependencies import get_current_user, get_supabase
 from app.modules.subscriptions.router import get_stripe_service
@@ -170,6 +173,79 @@ class TestGetCurrent:
         assert body["pending_plan"] == "professional"
         assert body["cancel_at_period_end"] is False
         assert body["subscription"]["stripe_subscription_id"] == "sub_123"
+
+    @pytest.mark.parametrize(
+        ("stripe_subscription", "expected"),
+        [
+            ({"status": "canceled", "current_period_end": 1798416000}, "cancelled"),
+            ({"status": "past_due", "cancel_at": 1798416000}, "ending"),
+            ({"status": "past_due", "current_period_end": 1798416000}, "overdue"),
+            (
+                {"status": "active", "items": {"data": [{"current_period_end": 1798416000}]}},
+                "renewing",
+            ),
+        ],
+    )
+    def test_account_uses_stripe_state_over_stored_renewal(
+        self, client, monkeypatch, stripe_subscription, expected
+    ):
+        db = FakeSupabase([
+            {
+                "id": "sub-1",
+                "user_id": "user-1",
+                "stripe_subscription_id": "sub_123",
+                "status": "past_due",
+                "current_period_end": "2026-12-28T00:00:00Z",
+                "cancel_at_period_end": False,
+            }
+        ])
+        provider = FakeStripeService()
+        calls = []
+
+        def get_subscription(subscription_id):
+            calls.append(subscription_id)
+            return stripe_subscription
+
+        monkeypatch.setattr(provider, "get_subscription", get_subscription, raising=False)
+        _override(client, _make_paid_user("studio"), db, provider)
+
+        response = client.get("/api/subscriptions/current?include_billing_status=true")
+        assert response.status_code == 200
+        assert response.json()["billing"]["state"] == expected
+        assert bool(response.json()["billing"]["date"]) == (expected in ("ending", "renewing"))
+        assert calls == ["sub_123"]
+        assert db.writes == {}
+
+    @pytest.mark.parametrize("status", ["cancelled", "canceled"])
+    def test_account_shows_cancellation_after_local_sync(self, client, status):
+        db = FakeSupabase([{"id": "sub-1", "user_id": "user-1", "status": status}])
+        _override(client, _make_paid_user("free"), db, FakeStripeService())
+
+        response = client.get("/api/subscriptions/current?include_billing_status=true")
+        assert response.status_code == 200
+        assert response.json()["billing"] == {"state": "cancelled", "date": None}
+        assert response.json()["subscription"] is None
+
+    def test_account_hides_unverified_renewal_when_stripe_is_unavailable(self, client, monkeypatch):
+        db = FakeSupabase([
+            {
+                "id": "sub-1",
+                "user_id": "user-1",
+                "stripe_subscription_id": "sub_123",
+                "status": "active",
+            }
+        ])
+        provider = FakeStripeService()
+
+        def get_subscription(_):
+            raise stripe.APIConnectionError("Stripe unavailable")
+
+        monkeypatch.setattr(provider, "get_subscription", get_subscription, raising=False)
+        _override(client, _make_paid_user(), db, provider)
+
+        response = client.get("/api/subscriptions/current?include_billing_status=true")
+        assert response.status_code == 200
+        assert response.json()["billing"] is None
 
     def test_returns_free_user_with_no_subscription(self, client, monkeypatch):
         _settings_with_prices(monkeypatch)

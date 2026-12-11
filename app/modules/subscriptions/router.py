@@ -139,15 +139,17 @@ async def get_usage(
 
 
 @router.get("/current", response_model=CurrentSubscriptionResponse)
-async def get_current_subscription(
+def get_current_subscription(
+    include_billing_status: bool = False,
     user: AuthUser = Depends(get_current_user),
     service: SubscriptionService = Depends(get_subscription_service),
-):
-    """Return everything the frontend needs to render plan UI in one call.
-
-    Used by Pricing.tsx (to decide CTA labels per card) and the Account tab.
-    """
-    return CurrentSubscriptionResponse(**service.get_current(user.id, user.plan))
+    stripe_service: StripeService = Depends(get_stripe_service),
+) -> CurrentSubscriptionResponse:
+    """Return plan details and optionally verify the customer's billing status."""
+    details = service.get_current(user.id, user.plan)
+    if include_billing_status:
+        details["billing"] = service.get_account_billing(user.id, details["subscription"], stripe_service)
+    return CurrentSubscriptionResponse(**details)
 
 
 @router.post("/preview-change", response_model=PreviewChangeResponse)
