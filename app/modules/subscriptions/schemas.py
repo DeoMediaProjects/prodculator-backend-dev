@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -57,8 +58,14 @@ class ChangePlanResponse(BaseModel):
     effective_at: datetime | None = None
 
 
+class AccountBillingStatus(BaseModel):
+    state: Literal["cancelled", "ending", "overdue", "renewing"]
+    date: datetime | None = None
+
+
 class CurrentSubscriptionResponse(BaseModel):
     subscription: SubscriptionRecord | None = None
+    billing: AccountBillingStatus | None = None
     plan: str  # normalized current plan from user.plan
     pending_plan: str | None = None  # set when a downgrade is scheduled
     past_due_since: datetime | None = None
