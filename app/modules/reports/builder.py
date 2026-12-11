@@ -1992,12 +1992,12 @@ class ReportBuilder:
                 # Look up rates for each stackable programme so the AI
                 # references DB values, not its own (potentially stale) data.
                 stacking_rates: list[dict] = []
-                for prog_name in db_stackable:
-                    prog_row = self._incentives_by_program.get(prog_name) or self._incentives_by_program.get(prog_name.lower())
+                for stackable_name in db_stackable:
+                    prog_row = self._incentives_by_program.get(stackable_name) or self._incentives_by_program.get(stackable_name.lower())
                     if prog_row:
                         rate_g = to_float(prog_row.get("rate_gross"))
                         rate_str = prog_row.get("rate") or ""
-                        entry: dict = {"program": prog_name}
+                        entry: dict = {"program": stackable_name}
                         if rate_g:
                             entry["rate_gross"] = rate_g
                         if rate_str:
