@@ -35,6 +35,24 @@ For quick local dev without a worker, set `REPORT_QUEUE_ENABLED=false` to fall
 back to in-process FastAPI BackgroundTasks — convenient, but not durable across
 restarts. The test suite forces this off automatically.
 
+### Gemini-only production rollout (explicit opt-in)
+
+Set `LLM_PROVIDER_MODE=gemini_only` in **both** the Railway API and report
+worker environments together with the existing `GEMINI_API_KEY` and
+`GEMINI_MODEL` settings. The legacy fallback list is ignored in exclusive
+mode, and no Anthropic or OpenAI client is constructed or contacted even if
+those keys remain in the environment. Remove/revoke retired provider keys
+separately after the new routing is verified; do not log or copy key values.
+
+`legacy` remains the backward-compatible default for existing dev environments.
+Do not merge/deploy the Gemini-only frontend wording until both production
+services are verified in Gemini-only mode. Pause report submissions during
+rollout, check both services deployed the same revision, run one synthetic
+report, confirm only Gemini probe/stage logs and audit the completed report.
+If Gemini is unavailable at preflight, creation stops before consuming a
+report credit. An availability failure after generation starts propagates to
+the existing failed-report/refund flow rather than invoking another provider.
+
 ## Docker
 
 ```bash
