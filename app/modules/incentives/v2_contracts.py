@@ -143,6 +143,7 @@ CANONICAL_INPUTS: Final[dict[str, str]] = {
     "vendor_spend": "Qualified vendor or non-labour spend",
     "local_core_expenditure": "Local core costs",
     "global_core_expenditure": "Relevant global core costs",
+    "animation_core_expenditure": "Worldwide core expenditure on animation",
     "vfx_expenditure": "Qualifying visual effects base",
     "pdv_expenditure": "Qualifying post, digital and visual effects base",
     "qape": "Qualifying Australian Production Expenditure",
