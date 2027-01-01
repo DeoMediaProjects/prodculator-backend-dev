@@ -604,6 +604,7 @@ class ReportValidator:
         fx_rate_to_gbp: float | None = None,
         statutory_qualifying_spend: "StatutoryQualifyingSpend | None" = None,
         fx_rates_from_gbp: dict[str, float] | None = None,
+        allow_uk_vfx_estimate: bool = False,
     ) -> dict | None:
         """Compute the correct rebate for a single incentive programme,
         applying qualifying-spend caps, rate-tier thresholds, and ATL
@@ -633,7 +634,26 @@ class ReportValidator:
         if (rate_gross is None or rate_gross == 0) and (rate_net is None or rate_net == 0):
             return None
 
+        from app.core.formats import canonical_format
+        from app.modules.reports.statutory_calculation import is_irish_section_481
+
         statutory_core = None
+        # A reviewed Section 481 row cannot use the entire project budget as
+        # a proxy for Irish eligible expenditure.
+        irish_481 = is_irish_section_481(db_row)
+        if irish_481:
+            if statutory_qualifying_spend is None:
+                return None
+            inputs = statutory_qualifying_spend.inputs_used
+            local = inputs.get("eligible_local_spend")
+            total = inputs.get("qualified_production_expenditure")
+            local_min = cls._amount_in_gbp(125_000, "EUR", fx_rates_from_gbp)
+            total_min = cls._amount_in_gbp(250_000, "EUR", fx_rates_from_gbp)
+            if (
+                local is None or total is None or local_min is None or total_min is None
+                or local < local_min or total < total_min or local > total or total > budget_gbp
+            ):
+                return None
         if statutory_qualifying_spend is not None and db_row.get("programme_id") in {"GB_AVEC", "GB_IFTC"}:
             core = statutory_qualifying_spend.inputs_used
             local = core.get("local_core_expenditure")
@@ -655,10 +675,56 @@ class ReportValidator:
             # producer's figure is net of the costs the programme excludes.
             qs_type = "statutory"
             qualifying_spend = statutory_qualifying_spend.amount
+            if irish_481:
+                # Certificate date is not yet collected; apply the older
+                # EUR70m ceiling conservatively rather than assume EUR125m.
+                old_cap = cls._amount_in_gbp(70_000_000, "EUR", fx_rates_from_gbp)
+                if old_cap is None:
+                    return None
+                qualifying_spend = min(qualifying_spend, old_cap)
             qualifying_spend_pct = (
                 (qualifying_spend / budget_gbp * 100) if budget_gbp > 0 else 100
             )
             qualifying_spend_note = statutory_qualifying_spend.note
+            if irish_481:
+                qualifying_spend_note = (
+                    f"{qualifying_spend_note or ''} EUR70m conservative cap pending certificate date; "
+                    "EUR125m applies to qualifying certifications from 28 March 2024."
+                ).strip()
+            if db_row.get("programme_id") == "GB_AVEC" and canonical_format(production_format) == "animation":
+                # HMRC: animation AVEC is 39% gross. Do not blend with IFTC or
+                # enhanced VFX; the standard statutory base is unchanged.
+                rate_gross, rate_net = 39.0, 29.25
+                db_row = {**db_row, "rate_tier_json": None}
+                qualifying_spend_note = (
+                    f"{qualifying_spend_note or ''} Conditional animation AVEC at 39% gross; "
+                    "29.25% illustrative net, subject to animation and BFI eligibility."
+                ).strip()
+            elif (
+                allow_uk_vfx_estimate and db_row.get("programme_id") == "GB_AVEC"
+                and canonical_format(production_format) in {"feature", "tv_series"}
+                and "vfx_expenditure" in statutory_qualifying_spend.inputs_used
+            ):
+                # HMRC additional VFX credit is 39% of eligible VFX less
+                # normal AVEC already attributable to those costs. Allocate
+                # the 80% cap reduction to VFX first, as HMRC's formula does.
+                local_core = statutory_qualifying_spend.inputs_used["local_core_expenditure"]
+                vfx = statutory_qualifying_spend.inputs_used["vfx_expenditure"]
+                if vfx > 0:
+                    cap_reduction = max(0.0, local_core - qualifying_spend)
+                    already_credited = max(0.0, vfx - cap_reduction)
+                    gross = 0.34 * qualifying_spend + 0.39 * vfx - 0.34 * already_credited
+                    qualifying_spend += min(vfx, cap_reduction)
+                    qualifying_spend_pct = qualifying_spend / budget_gbp * 100
+                    rate_gross = gross / qualifying_spend * 100
+                    rate_net = rate_gross * 0.75
+                    db_row = {**db_row, "rate_tier_json": None}
+                    qualifying_spend_note = (
+                        f"{qualifying_spend_note or ''} Conditional completion-stage UK VFX estimate: "
+                        "39% of qualifying UK VFX costs less ordinary AVEC already attributable "
+                        "to them. Restricted to eligible costs from 1 January 2025, standard AVEC "
+                        "and final BFI certification. The displayed rate is blended, not a headline rate."
+                    ).strip()
         else:
             # Step 1 — qualifying spend: type-aware calculation, for db_row.
             #
