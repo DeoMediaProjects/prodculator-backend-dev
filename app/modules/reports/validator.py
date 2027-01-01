@@ -633,6 +633,20 @@ class ReportValidator:
         if (rate_gross is None or rate_gross == 0) and (rate_net is None or rate_net == 0):
             return None
 
+        statutory_core = None
+        if statutory_qualifying_spend is not None and db_row.get("programme_id") in {"GB_AVEC", "GB_IFTC"}:
+            core = statutory_qualifying_spend.inputs_used
+            local = core.get("local_core_expenditure")
+            statutory_core = core.get("global_core_expenditure")
+            # HMRC: at least 10% of global core costs must be incurred in the UK.
+            # Global core expenditure cannot be larger than the overall budget.
+            if (
+                local is None or statutory_core is None or statutory_core <= 0
+                or local > statutory_core or statutory_core > budget_gbp
+                or local < 0.10 * statutory_core
+            ):
+                return None
+
         if statutory_qualifying_spend is not None:
             # A supplied statutory base is already the programme's own definition
             # of qualifying expenditure, so none of the derivations below apply to
@@ -673,6 +687,7 @@ class ReportValidator:
             qualifying_spend_pct=qualifying_spend_pct,
             qualifying_spend_note=qualifying_spend_note,
             statutory_base=statutory_qualifying_spend is not None,
+            statutory_core=statutory_core,
         )
 
     @classmethod
@@ -805,6 +820,7 @@ class ReportValidator:
         #: both would reason about the replacement using the original
         #: programme's statutory base, which is a different definition.
         statutory_base: bool = False,
+        statutory_core: float | None = None,
     ) -> dict | None:
         """Programme selection, rate tiers, ATL, caps — Steps 2 to 5.
 
@@ -847,7 +863,11 @@ class ReportValidator:
             )
             if cap_amount_gbp is None:
                 return None
-        capped_out = cap_amount_gbp is not None and budget_gbp > cap_amount_gbp
+        ceiling_basis = (
+            statutory_core if statutory_core is not None
+            and db_row.get("cap_basis") == "core_costs" else budget_gbp
+        )
+        capped_out = cap_amount_gbp is not None and ceiling_basis > cap_amount_gbp
         if statutory_base and capped_out:
             return None
         if capped_out:
@@ -930,7 +950,7 @@ class ReportValidator:
         # calculate a blended rate
         effective_rate_gross = rate_gross or 0
         effective_rate_net = rate_net or 0
-        if rate_tier_raw and (cap_amount_gbp is None or budget_gbp <= cap_amount_gbp):
+        if rate_tier_raw and (cap_amount_gbp is None or ceiling_basis <= cap_amount_gbp):
             try:
                 tiers = (
                     _json.loads(rate_tier_raw)
