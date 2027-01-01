@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+import pytest
 from types import SimpleNamespace
 
 from app.modules.calculator.schemas import ScenarioRequest
@@ -42,7 +43,7 @@ class _FakeFX:
         }
 
     def get_rates_batch(self, _base: str, targets: list[str]):
-        return {target: (350.0, date(2026, 6, 7)) for target in targets}
+        return {target: (350.0 if target == 'HUF' else 1.0, date(2026, 6, 7)) for target in targets}
 
     def compute_currency_advantage_score(self, budget_currency: str, territory_currency: str):
         self.currency_advantage_calls.append((budget_currency, territory_currency))
@@ -184,8 +185,8 @@ class _NonGbpFX(_FakeFX):
         }
 
     def get_rates_batch(self, _base: str, targets: list[str]):
-        # USD->HUF = 10; GBP->HUF = 20. USD->CAD = 0.75; GBP->CAD = 1.5.
-        rates = {"HUF": 10.0, "CAD": 0.75, "USD": 1.0, "GBP": 0.5}
+        # GBP-anchored snapshot: USD->HUF = 10; USD->CAD = 0.75.
+        rates = {"HUF": 20.0, "CAD": 1.5, "USD": 2.0, "GBP": 1.0, "EUR": 1.2, "KRW": 1600.0, "CAD": 1.5, "AUD": 1.8, "ZAR": 23.0}
         return {target: (rates[target], date(2026, 12, 1)) for target in targets}
 
 
@@ -256,3 +257,97 @@ def test_foreign_qualifying_spend_ceiling_uses_same_quote():
     )
     assert result["qualifying_spend"] == 3_000
     assert result["net_rebate"] == 900
+
+
+class _SnapshotFX(_FakeFX):
+    rates = {"GBP": 1.0, "USD": 1.25, "EUR": 1.2, "KRW": 1600.0}
+
+    def get_rates_batch(self, base, targets):
+        assert base == "GBP"
+        return {target: (self.rates[target], date(2026, 12, 1)) for target in targets}
+
+    def convert_budget(self, *_args):
+        raise AssertionError("Budget must use the same snapshot")
+
+
+def _statutory_service():
+    # Synthetic programme and quote data, not representations of Korea's live scheme.
+    programme = {
+        **_incentive(), "territory": "South Korea", "programme_id": "test-kr",
+        "program": "Synthetic rebate", "currency": "KRW",
+        "qs_engine_type": "ELIGIBLE_LOCAL_SPEND",
+        "rebate_cap_amount": 16_000_000, "rebate_cap_currency": "KRW",
+    }
+    db = _FakeDB({"incentive_programs": [programme]})
+    service = CalculatorService(db, db.settings)
+    service.fx = _SnapshotFX()
+    return service
+
+
+def _statutory_request(currency="GBP", cost=40_000, programme="test-kr"):
+    factor = _SnapshotFX.rates[currency]
+    inputs = [] if cost is None else [{
+        "input_key": "eligible_local_spend", "amount": cost * factor,
+        "currency": currency, "input_status": "planning_assumption",
+        "input_source": "user_entered",
+    }]
+    return ScenarioRequest(
+        budget_amount=100_000 * factor, budget_currency=currency,
+        calculation_mode="statutory", vfx_pct=25, territories=["South Korea"],
+        statutory_scenarios=[{"territory": "South Korea", "programme_id": programme,
+                              "calculation_inputs": inputs}],
+    )
+
+
+@pytest.mark.parametrize("currency", ["GBP", "USD", "EUR", "KRW"])
+def test_statutory_equivalent_budgets_use_one_snapshot(currency):
+    response = _statutory_service().compute_scenario(_statutory_request(currency))
+    result = response.territories[0]
+    factor = _SnapshotFX.rates[currency]
+    assert response.budget_gbp == pytest.approx(100_000)
+    assert response.fx_rates_date == "2026-12-01"
+    assert result.fx_rate_date == response.fx_rates_date
+    assert result.qualifying_spend / factor == pytest.approx(40_000)
+    assert result.estimated_rebate / factor == pytest.approx(10_000)
+    assert result.net_saving == result.estimated_rebate
+    assert result.calculation_status == "statutory_inputs_used"
+    assert result.bankability_label == "VERIFY FIRST"
+    assert result.vfx_uplift_value is None
+
+
+@pytest.mark.parametrize("cost,programme", [(None, "test-kr"), (40_000, "other-programme")])
+def test_missing_or_previous_programme_costs_are_not_assessed(cost, programme):
+    result = _statutory_service().compute_scenario(_statutory_request(cost=cost, programme=programme)).territories[0]
+    assert result.estimated_rebate is None
+    assert result.qualifying_spend is None
+    assert result.net_saving is None
+    assert result.calculation_status == "not_assessed"
+    assert "eligible_local_spend" in result.statutory_questions
+
+
+def test_explicit_zero_is_not_missing():
+    result = _statutory_service().compute_scenario(_statutory_request(cost=0)).territories[0]
+    assert result.estimated_rebate == 0
+    assert result.calculation_status == "statutory_inputs_used"
+
+
+def test_mixed_quote_dates_do_not_calculate_foreign_cap():
+    service = _statutory_service()
+    original = service.fx.get_rates_batch
+
+    def mixed(base, targets):
+        result = original(base, targets)
+        result["KRW"] = (1600.0, date(2026, 11, 30))
+        return result
+
+    service.fx.get_rates_batch = mixed
+    result = service.compute_scenario(_statutory_request()).territories[0]
+    assert result.estimated_rebate is None
+    assert "FX" in result.calculation_note
+
+
+def test_incompatible_input_currency_is_rejected():
+    payload = _statutory_request().model_dump()
+    payload["statutory_scenarios"][0]["calculation_inputs"][0]["currency"] = "USD"
+    with pytest.raises(ValueError, match="budget currency"):
+        ScenarioRequest(**payload)
