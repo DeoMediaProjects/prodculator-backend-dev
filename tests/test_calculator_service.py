@@ -186,7 +186,7 @@ class _NonGbpFX(_FakeFX):
 
     def get_rates_batch(self, _base: str, targets: list[str]):
         # GBP-anchored snapshot: USD->HUF = 10; USD->CAD = 0.75.
-        rates = {"HUF": 20.0, "CAD": 1.5, "USD": 2.0, "GBP": 1.0, "EUR": 1.2, "KRW": 1600.0, "CAD": 1.5, "AUD": 1.8, "ZAR": 23.0}
+        rates = {"HUF": 20.0, "USD": 2.0, "GBP": 1.0, "EUR": 1.2, "KRW": 1600.0, "CAD": 1.5, "AUD": 1.8, "ZAR": 23.0}
         return {target: (rates[target], date(2026, 12, 1)) for target in targets}
 
 
@@ -260,7 +260,7 @@ def test_foreign_qualifying_spend_ceiling_uses_same_quote():
 
 
 class _SnapshotFX(_FakeFX):
-    rates = {"GBP": 1.0, "USD": 1.25, "EUR": 1.2, "KRW": 1600.0}
+    rates = {"GBP": 1.0, "USD": 1.25, "EUR": 1.2, "KRW": 1600.0, "CAD": 1.5, "AUD": 1.8, "ZAR": 23.0}
 
     def get_rates_batch(self, base, targets):
         assert base == "GBP"
