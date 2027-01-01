@@ -162,3 +162,15 @@ def test_calculator_displays_net_rate_and_net_rebate():
     assert territory.rate_display == "20% net (30% gross)"
     assert territory.estimated_rebate_display == "$200,000"
     assert territory.estimated_rebate == 200_000
+
+def test_currency_score_cannot_create_additional_cash_saving():
+    db = _FakeDB({"incentive_programs": [_incentive()], "territory_profiles": []})
+    service = CalculatorService(db, db.settings)
+    service.fx = _FakeFX()  # Deliberately returns an unusually high score (77).
+    result = service.compute_scenario(
+        ScenarioRequest(budget_amount=100_000, budget_currency="USD", territories=["Hungary"])
+    ).territories[0]
+    assert result.currency_advantage_score == 77
+    assert result.estimated_rebate == 30_000
+    assert result.net_saving == result.estimated_rebate
+    assert result.net_saving_display == result.estimated_rebate_display
