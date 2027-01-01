@@ -10,6 +10,7 @@ from fastapi import (
     APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, Response, UploadFile,
 )
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.core.alerts import ALERT_REPORT_GENERATION, send_admin_alert
 from app.core.database_client import DatabaseClient
@@ -667,6 +668,28 @@ _TERRITORY_LIMITS: dict[str, int | None] = {
 }
 
 
+def _render_saved_paid_report_pdf(report: dict) -> bytes | None:
+    """Render the canonical PDF from the saved report, without AI or billing."""
+    report_data = report.get("report_data")
+    if (
+        report.get("status") != "completed"
+        or report.get("report_type") not in ("paid", "b2b")
+        or not isinstance(report_data, dict)
+        or not report_data
+        or report_data.get("error")
+    ):
+        return None
+    pdf_service = PDFService()
+    html = pdf_service.render_report_html(
+        report_data,
+        script_title=report.get("script_title") or "Report",
+        report_type=report["report_type"],
+        created_at=str(report.get("created_at", "")),
+        request_config=report.get("request_metadata") or {},
+    )
+    return pdf_service.generate_pdf_bytes(html)
+
+
 @router.get("/{report_id}/pdf")
 async def download_pdf(
     report_id: str,
@@ -680,7 +703,8 @@ async def download_pdf(
     Free-tier users receive an on-the-fly generated PDF showing the incentive
     and location sections, with locked placeholder pages for premium sections,
     plus a trial watermark. Paid users (or users who have upgraded) receive the
-    full clean PDF stored in S3.
+    full clean PDF stored in S3. If it is missing, render the completed
+    stored report data with the same canonical template, without a new analysis.
     """
     from app.models.enums import normalize_plan
 
@@ -722,27 +746,36 @@ async def download_pdf(
         # today's storage config matches what was active at generation time,
         # which is exactly the kind of drift that produced silent 404s.
         s3_key = report.get("pdf_url")
-        if not s3_key:
-            # The report row exists but no PDF was ever stored. Distinct from the
-            # object having gone missing afterwards, and the two need different
-            # remedies, so they are logged separately rather than sharing one
-            # anonymous 404.
-            logger.warning(
-                "PDF requested but report has no pdf_url: report_id=%s status=%s",
-                report_id,
-                report.get("status"),
-            )
-            raise HTTPException(status_code=404, detail="PDF not found")
-        try:
-            pdf_bytes = supabase.storage.from_("reports").download_key(s3_key)
-        except Exception:
-            logger.exception(
-                "PDF download from storage failed: report_id=%s key=%s backend=%s",
-                report_id,
-                s3_key,
-                supabase.storage.backend_name,
-            )
-            raise HTTPException(status_code=404, detail="PDF not found")
+        pdf_bytes = None
+        if s3_key:
+            try:
+                pdf_bytes = supabase.storage.from_("reports").download_key(s3_key)
+            except Exception:
+                logger.exception(
+                    "PDF download from storage failed: report_id=%s",
+                    report_id,
+                )
+        if not pdf_bytes:
+            # Never regenerate the analysis or consume a report credit.
+            # Render only an entitled owner's completed, saved report.
+            if (
+                report.get("status") != "completed"
+                or report.get("report_type") not in ("paid", "b2b")
+                or not isinstance(report.get("report_data"), dict)
+                or not report["report_data"]
+                or report["report_data"].get("error")
+            ):
+                raise HTTPException(status_code=404, detail="Report data not available for PDF recovery")
+            logger.info("Recovering PDF from saved report: report_id=%s", report_id)
+            try:
+                pdf_bytes = await run_in_threadpool(_render_saved_paid_report_pdf, report)
+            except Exception:
+                logger.exception("PDF recovery failed: report_id=%s", report_id)
+                raise HTTPException(
+                    status_code=503, detail="PDF generation temporarily unavailable",
+                ) from None
+            if not pdf_bytes:
+                raise HTTPException(status_code=503, detail="PDF generation temporarily unavailable")
 
     return Response(
         content=pdf_bytes,

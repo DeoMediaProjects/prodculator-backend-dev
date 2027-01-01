@@ -1,4 +1,9 @@
+import asyncio
 import json
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
 
 from app.core.dependencies import get_current_user, get_optional_user
 from app.modules.reports import router as reports_router
@@ -497,3 +502,59 @@ def test_delete_report_not_found(client, auth_user):
 
     response = client.delete("/api/reports/does-not-exist", headers={"Authorization": "Bearer token"})
     assert response.status_code == 404
+
+
+def test_missing_paid_pdf_uses_saved_canonical_report_without_new_analysis(monkeypatch):
+    report_data = {"locationRankings": [{"name": "United Kingdom", "score": 81}]}
+    request_metadata = {"budget_amount": 150_000, "budget_currency": "GBP"}
+    report = {
+        "id": "report-1", "user_id": "owner", "script_title": "Test",
+        "report_type": "paid", "status": "completed", "pdf_url": None,
+        "report_data": report_data, "request_metadata": request_metadata,
+        "created_at": "2026-01-01T00:00:00Z",
+    }
+    calls = []
+
+    class StubPDF:
+        def render_report_html(self, data, **kwargs):
+            calls.append((data, kwargs))
+            return "<html>canonical report</html>"
+
+        def generate_pdf_bytes(self, html):
+            assert html == "<html>canonical report</html>"
+            return b"%PDF-test"
+
+    monkeypatch.setattr(reports_router, "PDFService", StubPDF)
+    response = asyncio.run(reports_router.download_pdf(
+        "report-1",
+        user=SimpleNamespace(id="owner", plan="professional"),
+        service=SimpleNamespace(get_report=lambda _id: report),
+        supabase=SimpleNamespace(),
+        settings=SimpleNamespace(),
+    ))
+    assert response.body == b"%PDF-test"
+    assert response.media_type == "application/pdf"
+    assert calls[0][0] == report_data
+    assert calls[0][1]["request_config"] == request_metadata
+    assert calls[0][1]["report_type"] == "paid"
+
+
+@pytest.mark.parametrize("status,owner,expected", [
+    ("processing", "owner", 404),
+    ("completed", "different-user", 403),
+])
+def test_paid_pdf_recovery_rejects_incomplete_or_unauthorized_reports(status, owner, expected):
+    report = {
+        "id": "report-1", "user_id": "owner", "script_title": "Test",
+        "report_type": "paid", "status": status, "pdf_url": None,
+        "report_data": {"locationRankings": []},
+    }
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(reports_router.download_pdf(
+            "report-1",
+            user=SimpleNamespace(id=owner, plan="professional"),
+            service=SimpleNamespace(get_report=lambda _id: report),
+            supabase=SimpleNamespace(),
+            settings=SimpleNamespace(),
+        ))
+    assert exc.value.status_code == expected
