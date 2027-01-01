@@ -229,47 +229,24 @@ class FXService:
     def compute_currency_advantage_score(
         self, budget_currency: str, territory_currency: str
     ) -> tuple[int, str | None]:
-        """Compute currency advantage score (0-100) per v3 spec Section 04.
+        """Return a neutral score until sourced cost or FX-risk data exists.
 
-        Returns (score, volatility_warning_or_None).
-        - Same currency → 50 (neutral)
-        - Budget currency stronger → score > 50
-        - Budget currency weaker → score < 50
+        Conversion rates describe denominations, not relative purchasing power.
+        Keep the dimension and warning fields for existing report consumers.
         """
-        bc = budget_currency.upper()
-        tc = territory_currency.upper()
-
-        if bc == tc:
-            return 50, None
-
-        # Get how many units of territory currency 1 unit of budget currency buys
-        rate, _ = self.get_rate(bc, tc)
-        return self.score_from_rate(rate, bc, tc)
+        return self.score_from_rate(1.0, budget_currency, territory_currency)
 
     def score_from_rate(self, rate: float, bc: str, tc: str) -> tuple[int, str | None]:
-        """Score an already-resolved rate, so batch callers avoid re-fetching."""
+        """A nominal exchange rate alone cannot establish a cost advantage."""
+        bc, tc = bc.upper(), tc.upper()
         if bc == tc:
             return 50, None
-
-        # Compute advantage based on the rate magnitude.
-        # We use log-scale normalisation to handle extreme differentials
-        # (e.g. GBP → NGN at 2085:1) without saturating the score.
-        import math
-        log_rate = math.log10(max(rate, 0.001))
-        # log_rate > 0 means budget_currency buys >1 unit of territory_currency (advantage)
-        # log_rate < 0 means budget_currency buys <1 unit (disadvantage)
-        # Scale: log10(2085) ≈ 3.32 → should map to ~95
-        # log10(23.8) ≈ 1.38 → should map to ~82
-        # log10(1.17) ≈ 0.07 → should map to ~53
-        # log10(0.85) ≈ -0.07 → should map to ~47
-        advantage = log_rate * 14  # scale factor: ±3.5 log units → ±49 points
-        score = int(50 + max(-48, min(48, advantage)))
-        score = max(0, min(100, score))
-
-        # Volatility warning
+        explanation = (
+            "Currency score is neutral: a nominal exchange rate does not "
+            "establish production cost savings."
+        )
         warning = _VOLATILE_CURRENCIES.get(tc) or _VOLATILE_CURRENCIES.get(bc)
-
-        return score, warning
+        return 50, f"{explanation} {warning}" if warning else explanation
 
     def compute_currency_advantage_batch(
         self,
