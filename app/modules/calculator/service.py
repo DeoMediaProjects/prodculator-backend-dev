@@ -101,8 +101,14 @@ class CalculatorService:
             ccy = TERRITORY_CURRENCY.get(t)
             if ccy:
                 target_currencies.add(ccy)
+        # Include the limit currencies of all candidate programmes, including
+        # replacement programmes that may differ from the territory currency.
+        target_currencies.update(ReportValidator.programme_fx_currencies([
+            row for territory in primary_territories
+            for row in territory_incentives.get(territory, [])
+        ]))
         fx_rates_batch = self.fx.get_rates_batch(
-            request.budget_currency, list(target_currencies),
+            request.budget_currency, sorted(target_currencies),
         )
         # Also get GBP rates for display conversion
         fx_rates_from_budget: dict[str, dict] = {}
@@ -111,6 +117,10 @@ class CalculatorService:
                 "rate": rate,
                 "rate_date": rate_date.isoformat() if hasattr(rate_date, "isoformat") else str(rate_date),
             }
+
+        fx_rates_from_budget[request.budget_currency] = {
+            "rate": 1.0, "rate_date": budget_gbp_info.get("rate_date"),
+        }
 
         fx_date_str: str | None = None
         for info in fx_rates_from_budget.values():
@@ -169,28 +179,33 @@ class CalculatorService:
         if not programme_name:
             return None
 
-        # Territory metadata
+        # Rebate arithmetic is performed in GBP. A USD -> ZAR rate is not a
+        # GBP -> ZAR rate. Use the same conversion chain as the output amounts.
+        fx_rates_from_gbp = ReportValidator.rates_from_budget(
+            fx_rates_from_budget, request.budget_currency, request.budget_amount, budget_gbp,
+        )
+        corrected = ReportValidator._compute_corrected_rebate(
+            best, budget_gbp, territory_incentives,
+            production_format=request.production_format,
+            fx_rates_from_gbp=fx_rates_from_gbp,
+        )
+        if corrected is None:
+            return None
+
+        # All visible metadata and stacking/ranking rules follow the programme
+        # actually modelled, not the one ruled out by its budget ceiling.
+        switched_programme = corrected.get("switched_programme")
+        if switched_programme:
+            replacement = next((row for row in rows if
+                (row.get("program_name") or row.get("program")) == switched_programme), None)
+            if replacement is None:
+                return None
+            best = replacement
+
         t_obj = resolve_territory(territory)
         iso = t_obj.iso if t_obj else None
         territory_currency = best.get("currency") or TERRITORY_CURRENCY.get(territory, "GBP")
         rate_type = best.get("rate_type") or ""
-
-        # ── Rebate calculation ─────────────────────────────────────────────
-        # Resolve FX rate for rebate cap enforcement
-        rebate_cap_currency = best.get("rebate_cap_currency")
-        fx_rate_to_gbp: float | None = None
-        if rebate_cap_currency and rebate_cap_currency != "GBP":
-            fx_info = fx_rates_from_budget.get(rebate_cap_currency)
-            if fx_info and fx_info.get("rate"):
-                fx_rate_to_gbp = fx_info["rate"]
-
-        corrected = ReportValidator._compute_corrected_rebate(
-            best, budget_gbp, territory_incentives,
-            production_format=request.production_format,
-            fx_rate_to_gbp=fx_rate_to_gbp,
-        )
-        if corrected is None:
-            return None
 
         def _display(gbp_amount: float) -> tuple[float, str]:
             d_amount, sym, _ = budget_to_display(
@@ -211,7 +226,6 @@ class CalculatorService:
             atl_budget_amount, atl_display = _display(atl_amount)
 
         rate_display = format_rate(corrected["rate_gross"], corrected["rate_net"]) or "N/A"
-        switched_programme = corrected.get("switched_programme")
         final_programme = switched_programme or programme_name
 
         # ── Currency advantage ─────────────────────────────────────────────
@@ -332,7 +346,7 @@ class CalculatorService:
 
         # ── Min spend ──────────────────────────────────────────────────────
         qs_min = to_float(best.get("qualifying_spend_min"))
-        qs_currency = best.get("qualifying_spend_currency") or "GBP"
+        qs_currency = best.get("qualifying_spend_currency") or best.get("currency") or "GBP"
         min_spend: str | None = None
         if qs_min and qs_min > 0:
             sym = currency_symbol(qs_currency)
