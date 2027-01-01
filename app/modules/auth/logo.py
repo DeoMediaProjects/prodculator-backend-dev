@@ -35,8 +35,8 @@ ALLOWED_FORMATS = frozenset({"PNG", "JPEG", "WEBP"})
 # bitmap a client has to hold.
 MAX_DIMENSION = 512
 
-# Guards against decompression bombs: a small file that decodes to an enormous
-# bitmap. Pillow warns above this and we refuse outright.
+# Hard endpoint pixel cap, checked on the identified dimensions before decoding.
+# Keep Pillow's process-wide safety setting unchanged.
 MAX_PIXELS = 8000 * 8000
 
 
@@ -60,27 +60,36 @@ def normalise_logo(raw: bytes) -> bytes:
         logger.exception("Pillow is unavailable, so logo uploads cannot be validated")
         raise LogoRejected("Image processing is unavailable right now.")
 
-    Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+    # Restrict identification itself; rejecting a format after Image.open()
+    # would already have exposed its parser to an untrusted upload.
+    formats = sorted(ALLOWED_FORMATS)
 
     # verify() must run on a fresh handle and leaves the image unusable after,
     # so the file is opened twice: once to authenticate it, once to convert it.
+    # Enforce the endpoint's own pixel cap before decoding rather than modifying
+    # Pillow's process-wide MAX_IMAGE_PIXELS (which only warns at its threshold).
     try:
-        probe = Image.open(io.BytesIO(raw))
-        detected = probe.format
-        probe.verify()
+        with Image.open(io.BytesIO(raw), formats=formats) as probe:
+            detected = probe.format
+            if detected not in ALLOWED_FORMATS:
+                raise LogoRejected("Logos must be a PNG, JPG or WEBP file.")
+            if probe.width * probe.height > MAX_PIXELS:
+                raise LogoRejected("That image has too many pixels.")
+            probe.verify()
+    except LogoRejected:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise LogoRejected("That image has too many pixels.") from None
     except Exception:
         # Covers truncated files, spoofed extensions and anything Pillow cannot
         # parse. The caller only needs to know it was not a usable image.
-        raise LogoRejected("That file is not a readable image.")
-
-    if detected not in ALLOWED_FORMATS:
-        raise LogoRejected("Logos must be a PNG, JPG or WEBP file.")
+        raise LogoRejected("That file is not a readable image.") from None
 
     try:
-        image = Image.open(io.BytesIO(raw))
-        # RGBA preserves transparency, which most logos rely on. Palette and
-        # greyscale sources convert cleanly into it.
-        image = image.convert("RGBA")
+        with Image.open(io.BytesIO(raw), formats=formats) as source:
+            # RGBA preserves transparency, which most logos rely on. Palette and
+            # greyscale sources convert cleanly into it.
+            image = source.convert("RGBA")
         image.thumbnail((MAX_DIMENSION, MAX_DIMENSION))
 
         out = io.BytesIO()

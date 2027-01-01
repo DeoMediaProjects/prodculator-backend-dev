@@ -131,7 +131,7 @@ def _gemini_sdk_available() -> bool:
 
 
 class ClaudeUnavailableError(Exception):
-    """The Anthropic API is unreachable/overloaded — distinct from a content
+    """The selected AI provider(s) are unreachable/overloaded — distinct from a content
     processing failure.
 
     Callers use this to avoid charging the user (pre-flight probe) and to mark a
@@ -327,10 +327,33 @@ class ScriptAnalysisService:
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.client = self._build_client(settings.ANTHROPIC_ANALYSIS_TIMEOUT)
-        self._last_llm_provider = "anthropic"
+        self.client = None if self._gemini_only() else self._build_client(
+            settings.ANTHROPIC_ANALYSIS_TIMEOUT
+        )
+        self._last_llm_provider = "gemini" if self._gemini_only() else "anthropic"
+
+    def _gemini_only(self) -> bool:
+        # getattr preserves the legacy behaviour of older test/dev settings doubles.
+        return getattr(self.settings, "LLM_PROVIDER_MODE", "legacy") == "gemini_only"
+
+    def _primary_model(self) -> str:
+        return self.settings.GEMINI_MODEL if self._gemini_only() else self.settings.ANTHROPIC_MODEL
+
+    def _require_gemini(self) -> None:
+        if not self._gemini_configured():
+            raise ClaudeUnavailableError(
+                "Gemini-only mode: Gemini API key, model or SDK is not configured"
+            )
+
+    def _require_llm_configured(self) -> None:
+        if self._gemini_only():
+            self._require_gemini()
+        elif not self.settings.ANTHROPIC_API_KEY and not self._fallback_chain():
+            raise ValueError("No LLM provider is configured")
 
     def _build_client(self, timeout_seconds: int) -> Anthropic:
+        if self._gemini_only():
+            raise ClaudeUnavailableError("Anthropic is disabled in Gemini-only mode")
         return Anthropic(
             api_key=self.settings.ANTHROPIC_API_KEY,
             timeout=float(timeout_seconds),
@@ -341,6 +364,8 @@ class ScriptAnalysisService:
         return bool(getattr(self.settings, "OPENAI_API_KEY", "") and getattr(self.settings, "OPENAI_MODEL", ""))
 
     def _build_openai_client(self, timeout_seconds: int) -> OpenAI:
+        if self._gemini_only():
+            raise ClaudeUnavailableError("OpenAI is disabled in Gemini-only mode")
         return OpenAI(
             api_key=self.settings.OPENAI_API_KEY,
             timeout=float(timeout_seconds),
@@ -372,6 +397,9 @@ class ScriptAnalysisService:
         for. Unknown names, duplicates and providers whose key (or SDK) is missing
         are dropped, so the list is always safe to iterate and call.
         """
+        if self._gemini_only():
+            # The legacy fallback list is deliberately ignored in exclusive mode.
+            return ["gemini"] if self._gemini_configured() else []
         raw = getattr(self.settings, "LLM_FALLBACK_PROVIDERS", "") or ""
         requested = [part.strip().lower() for part in raw.split(",") if part.strip()]
         if not requested:
@@ -473,13 +501,22 @@ class ScriptAnalysisService:
     def check_available(self) -> None:
         """Pre-flight reachability probe — call BEFORE charging for a report.
 
-        Issues a minimal (max_tokens=1) request against the configured model with
-        a short timeout. Raises ClaudeUnavailableError only if Anthropic AND every
-        configured fallback provider (see LLM_FALLBACK_PROVIDERS) are unreachable,
-        so the caller can refuse to charge and surface "Scriptelligence is
-        currently not available" to the user. Returns None as soon as any one
-        provider answers.
+        Gemini-only mode probes Gemini alone. Legacy mode probes the configured
+        fallback chain after Anthropic. Raises ClaudeUnavailableError if no
+        permitted provider is reachable, so creation stops before charging.
         """
+        if self._gemini_only():
+            self._require_gemini()
+            timeout = getattr(self.settings, "ANTHROPIC_HEALTHCHECK_TIMEOUT", 10) or 10
+            try:
+                self._probe_fallback_provider("gemini", timeout)
+            except Exception as exc:
+                # Do not echo provider response bodies or credentials to callers.
+                logger.warning("Gemini-only availability probe failed: exc_type=%s", type(exc).__name__)
+                raise ClaudeUnavailableError("Gemini-only mode: Gemini is unavailable") from exc
+            logger.info("Gemini-only availability probe succeeded: model=%s", self.settings.GEMINI_MODEL)
+            return
+
         if not self.settings.ANTHROPIC_API_KEY:
             anthropic_error: Exception | None = ClaudeUnavailableError("Anthropic API key is not configured")
         else:
@@ -622,7 +659,7 @@ class ScriptAnalysisService:
         return file_bytes.decode("utf-8")
 
     def analyze(self, script_content: str, script_title: str) -> ScriptAnalysisResult:
-        """Analyze script using Anthropic Claude."""
+        """Analyze script using the configured LLM provider."""
         analysis, _meta = self.analyze_with_meta(script_content, script_title)
         return analysis
 
@@ -632,12 +669,16 @@ class ScriptAnalysisService:
         script_title: str,
     ) -> tuple[ScriptAnalysisResult, dict[str, Any]]:
         """Analyze script and return result plus metadata about the analysis path."""
-        if not self.settings.ANTHROPIC_API_KEY and not self._fallback_chain():
-            raise ValueError("No LLM provider is configured")
+        self._require_llm_configured()
 
         # Reuse a previously computed analysis for the same script + model,
         # skipping the (multi-call, billed) analysis pipeline on regeneration.
-        cache_key = _analysis_cache_key(self.settings.ANTHROPIC_MODEL, script_content)
+        # A Gemini-only run must not reuse analysis previously generated by Anthropic.
+        cache_model = (
+            f"gemini_only:{self.settings.GEMINI_MODEL}" if self._gemini_only()
+            else self.settings.ANTHROPIC_MODEL
+        )
+        cache_key = _analysis_cache_key(cache_model, script_content)
         cached = _analysis_cache_get(cache_key)
         if cached is not None:
             result, meta = cached
@@ -790,7 +831,7 @@ class ScriptAnalysisService:
             len(script_content),
             len(chunks),
             chunk_stats.get("droppedChunks", 0),
-            self.settings.ANTHROPIC_MODEL,
+            self._primary_model(),
             self._stage_max_tokens(self._STAGE_SCRIPT_CHUNK),
             self._stage_timeout(self._STAGE_SCRIPT_CHUNK),
         )
@@ -808,6 +849,9 @@ class ScriptAnalysisService:
             except Exception as exc:
                 failed_chunks += 1
                 if self._is_provider_unavailable_error(exc):
+                    if self._gemini_only():
+                        # A mid-report outage must fail the job/refund, not ship partial AI analysis.
+                        raise ClaudeUnavailableError("Gemini unavailable during script analysis") from exc
                     availability_failures += 1
                 stop_reason = self._infer_stop_reason(exc)
                 if stop_reason:
@@ -1605,15 +1649,14 @@ class ScriptAnalysisService:
         for attempt in range(1, max_attempts + 1):
             try:
                 client = self._build_client(stage_timeout)
-                api_key_preview = (self.settings.ANTHROPIC_API_KEY or "")[:12] + "..."
                 logger.info(
                     "Anthropic request: stage=%s attempt=%s/%s model=%s "
-                    "max_tokens=%s timeout=%s base_url=%s api_key=%s "
+                    "max_tokens=%s timeout=%s base_url=%s "
                     "has_output_config=%s prompt_chars=%s",
                     stage, attempt, max_attempts, self.settings.ANTHROPIC_MODEL,
                     stage_max_tokens, stage_timeout,
                     getattr(client, "_base_url", getattr(client, "base_url", "unknown")),
-                    api_key_preview, bool(output_config), len(user_content),
+                    bool(output_config), len(user_content),
                 )
                 request_payload: dict[str, Any] = {
                     "model": self.settings.ANTHROPIC_MODEL,
@@ -1723,7 +1766,8 @@ class ScriptAnalysisService:
                 sleep(delay)
 
     def _call_llm_with_retry(self, **kwargs):
-        """Try Anthropic first; on a provider-unavailable failure (rate-limit
+        """Call Gemini directly in exclusive mode. Otherwise try Anthropic first;
+        on a provider-unavailable failure (rate-limit
         exhausted, timeout, connection, or quota/auth), walk the configured
         fallback chain (LLM_FALLBACK_PROVIDERS, default OpenAI then Gemini) with
         the IDENTICAL system_prompt/user_content/temperature/stage — same
@@ -1732,6 +1776,17 @@ class ScriptAnalysisService:
         so existing error handling (ClaudeUnavailableError classification,
         report-failed-and-refund) is unchanged.
         """
+        if self._gemini_only():
+            # No fallback to any other provider, including on auth/billing failure.
+            self._require_gemini()
+            self._last_llm_provider = "gemini"
+            try:
+                return self._call_gemini_with_retry(**kwargs)
+            except Exception as exc:
+                if self._is_provider_unavailable_error(exc):
+                    raise ClaudeUnavailableError("Gemini-only mode: Gemini is unavailable") from exc
+                raise
+
         self._last_llm_provider = "anthropic"
         try:
             return self._call_anthropic_with_retry(**kwargs)
@@ -1958,6 +2013,9 @@ class ScriptAnalysisService:
                     "Gemini request failed: stage=%s attempt=%s/%s exc_type=%s error=%s",
                     stage, attempt, max_attempts, type(exc).__name__, exc,
                 )
+                # Payment exhaustion is not a transient RESOURCE_EXHAUSTED rate limit.
+                if self._is_quota_or_auth_error(exc):
+                    raise
                 is_retryable = (
                     self._is_rate_limit_error(exc)
                     or self._is_timeout_error(exc)
@@ -2042,6 +2100,8 @@ class ScriptAnalysisService:
             # Gemini wording for the same conditions.
             or "api key not valid" in message
             or "api_key_invalid" in message
+            or "prepayment credits are depleted" in message
+            or "402 resource_exhausted" in message
             or "permission_denied" in message
             or ("billing" in message and "enable" in message)
         )
@@ -2053,7 +2113,8 @@ class ScriptAnalysisService:
         condition for the fallback chain and for the ClaudeUnavailableError
         classification in _analyze_chunked."""
         return (
-            cls._is_rate_limit_error(exc)
+            isinstance(exc, ClaudeUnavailableError)
+            or cls._is_rate_limit_error(exc)
             or cls._is_timeout_error(exc)
             or cls._is_connection_error(exc)
             or cls._is_quota_or_auth_error(exc)
@@ -2459,8 +2520,7 @@ PUNCTUATION RULE (applies to EVERY text field above): Do NOT use em-dashes or en
         """
         from app.modules.reports.builder import ReportBuilder
 
-        if not self.settings.ANTHROPIC_API_KEY and not self._fallback_chain():
-            raise ValueError("No LLM provider is configured")
+        self._require_llm_configured()
 
         started = perf_counter()
 
@@ -2500,7 +2560,7 @@ PUNCTUATION RULE (applies to EVERY text field above): Do NOT use em-dashes or en
             is_preview,
             len(user_message),
             len(skeleton.get("locationRankings", [])),
-            self.settings.ANTHROPIC_MODEL,
+            self._primary_model(),
         )
 
         try:
@@ -2510,7 +2570,9 @@ PUNCTUATION RULE (applies to EVERY text field above): Do NOT use em-dashes or en
                 temperature=0.2,
                 stage=self._STAGE_PRODUCTION_ANALYSIS,
             )
-        except Exception:
+        except Exception as exc:
+            if self._gemini_only() and self._is_provider_unavailable_error(exc):
+                raise ClaudeUnavailableError("Gemini unavailable during report narrative generation") from exc
             logger.exception(
                 "Narrative fill API call failed: preview=%s elapsed_ms=%s",
                 is_preview,
