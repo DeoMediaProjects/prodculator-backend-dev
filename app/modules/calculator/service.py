@@ -11,9 +11,10 @@ from __future__ import annotations
 import logging
 import math
 
+from app.core.formats import canonical_format
 from app.modules.incentives.v2_contracts import CANONICAL_INPUTS, ENGINE_REQUIRED_INPUTS
 from app.modules.reports.statutory_calculation import (
-    engine_of, resolve_statutory_qualifying_spend,
+    engine_of, is_irish_section_481, programme_required_inputs, resolve_statutory_qualifying_spend,
 )
 from app.modules.reports.format_eligibility import INELIGIBLE, evaluate_format_eligibility
 
@@ -239,11 +240,16 @@ class CalculatorService:
         calculation_note = None
         if strict:
             engine = engine_of(best)
-            required = list((declared_inputs or {}).get(programme_id) or ENGINE_REQUIRED_INPUTS.get(engine, ()))
+            required = list(programme_required_inputs(best, (declared_inputs or {}).get(programme_id)))
             # All engine-default requirements must be explicitly supplied too.
             required = list(dict.fromkeys([*required, *ENGINE_REQUIRED_INPUTS.get(engine, ())]))
             if all(key in CANONICAL_INPUTS for key in required):
                 questions = {key: CANONICAL_INPUTS[key] for key in required}
+                if is_irish_section_481(best):
+                    questions["eligible_local_spend"] = "Eligible Irish expenditure"
+                    questions["qualified_production_expenditure"] = "Total qualifying production cost"
+            if programme_id == "GB_AVEC" and canonical_format(request.production_format) in {"feature", "tv_series"}:
+                questions["vfx_expenditure"] = "Optional: eligible UK VFX costs for final claim (from 1 January 2025)"
             entry = next((
                 item for item in request.statutory_scenarios
                 if item.territory == territory and item.programme_id == programme_id
@@ -253,11 +259,11 @@ class CalculatorService:
             corrected = None
             if best not in candidates:
                 calculation_note = "No active programme within the budget ceiling and format constraints was identified."
-            elif not programme_id or not questions or len(questions) != len(required):
+            elif not programme_id or not required or not all(key in questions for key in required):
                 calculation_note = "This programme has no complete statutory input definition."
             elif missing_quotes:
                 calculation_note = "Consistent dated FX quote unavailable for programme currency or limit."
-            elif any(supplied.get(key) is None for key in questions):
+            elif any(supplied.get(key) is None for key in required):
                 calculation_note = "Enter the defined qualifying expenditure for this programme."
             elif engine == "CORE_LOWER_OF" and (
                 supplied["local_core_expenditure"] > supplied["global_core_expenditure"]
@@ -298,11 +304,14 @@ class CalculatorService:
                         production_format=request.production_format,
                         fx_rates_from_gbp=fx_rates_from_gbp,
                         statutory_qualifying_spend=statutory,
+                        allow_uk_vfx_estimate=True,
                     )
                     calculation_note = (
                         "Conditional estimate from producer-supplied costs; eligibility and funding not verified."
                         if corrected is not None else "Programme calculation or eligibility conditions could not be resolved."
                     )
+                    if corrected is not None and corrected.get("qualifying_spend_note"):
+                        calculation_note += " " + corrected["qualifying_spend_note"]
             assessed = corrected is not None
             if not assessed:
                 corrected = {
@@ -401,7 +410,9 @@ class CalculatorService:
 
         vfx_stacking_note: str | None = None
 
-        if strict and request.vfx_pct > 0:
+        if request.vfx_pct > 0 and territory == "United Kingdom":
+            vfx_stacking_note = "UK VFX is not added from a budget percentage; enter the optional eligible costs for a conditional final-claim estimate."
+        elif strict and request.vfx_pct > 0:
             vfx_stacking_note = "Supplementary VFX credits require separate qualifying costs and eligibility; not added."
         elif request.vfx_pct > 0:
             vfx_spend_gbp = budget_gbp * (request.vfx_pct / 100.0)
