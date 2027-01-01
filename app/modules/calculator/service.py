@@ -9,6 +9,13 @@ when no sourced data exists).
 from __future__ import annotations
 
 import logging
+import math
+
+from app.modules.incentives.v2_contracts import CANONICAL_INPUTS, ENGINE_REQUIRED_INPUTS
+from app.modules.reports.statutory_calculation import (
+    engine_of, resolve_statutory_qualifying_spend,
+)
+from app.modules.reports.format_eligibility import INELIGIBLE, evaluate_format_eligibility
 
 from app.core.config import Settings
 from app.core.database_client import DatabaseClient
@@ -60,22 +67,6 @@ class CalculatorService:
             if row.get("territory")
         }
 
-        # ── 2. Convert budget to GBP ───────────────────────────────────────
-        budget_gbp_info = self.fx.convert_budget(
-            request.budget_amount, request.budget_currency, "GBP",
-        )
-        budget_gbp: float = budget_gbp_info["converted"]
-        if budget_gbp <= 0:
-            return ScenarioResponse(
-                budget_amount=request.budget_amount,
-                budget_currency=request.budget_currency,
-                budget_gbp=0,
-                vfx_pct=request.vfx_pct,
-                production_format=request.production_format,
-                production_priority=request.production_priority,
-                territories=[],
-            )
-
         # ── 3. Index incentives by territory ───────────────────────────────
         territory_incentives = index_incentives_by_territory(incentives)
 
@@ -101,21 +92,50 @@ class CalculatorService:
             ccy = TERRITORY_CURRENCY.get(t)
             if ccy:
                 target_currencies.add(ccy)
-        fx_rates_batch = self.fx.get_rates_batch(
-            request.budget_currency, list(target_currencies),
-        )
-        # Also get GBP rates for display conversion
-        fx_rates_from_budget: dict[str, dict] = {}
-        for ccy, (rate, rate_date) in fx_rates_batch.items():
-            fx_rates_from_budget[ccy] = {
-                "rate": rate,
-                "rate_date": rate_date.isoformat() if hasattr(rate_date, "isoformat") else str(rate_date),
-            }
+        # Include the limit currencies of all candidate programmes, including
+        # replacement programmes that may differ from the territory currency.
+        target_currencies.update(ReportValidator.programme_fx_currencies([
+            row for territory in primary_territories
+            for row in territory_incentives.get(territory, [])
+        ]))
+        # One GBP anchor and one quote date for all calculations and display.
+        # Identity GBP is not a dated market quote. Do not blend older cached
+        # rates into a newer snapshot or silently substitute a static cap rate.
+        target_currencies.update((request.budget_currency, "GBP", "USD", "EUR", "KRW", "CAD", "AUD", "ZAR"))
+        quotes = self.fx.get_rates_batch("GBP", sorted(target_currencies))
+        from app.modules.fx.service import _FALLBACK_DATE
 
-        fx_date_str: str | None = None
-        for info in fx_rates_from_budget.values():
-            fx_date_str = info.get("rate_date")
-            break
+        valid = {
+            ccy: (rate, str(day)) for ccy, (rate, day) in quotes.items()
+            if ccy != "GBP" and math.isfinite(rate) and rate > 0
+            and day is not None and not (str(day) == str(_FALLBACK_DATE) and math.isclose(rate, 1.0))
+        }
+        fx_date_str = max((day for _, day in valid.values()), default=None)
+        snapshot = {ccy: rate for ccy, (rate, day) in valid.items() if day == fx_date_str}
+        snapshot["GBP"] = 1.0
+        base_rate = snapshot.get(request.budget_currency)
+        if base_rate is None:
+            return ScenarioResponse(
+                budget_amount=request.budget_amount, budget_currency=request.budget_currency,
+                budget_gbp=0, vfx_pct=request.vfx_pct, production_format=request.production_format,
+                production_priority=request.production_priority, territories=[],
+                fx_rates_date=fx_date_str, fx_note="No consistent dated quote for the budget currency.",
+            )
+        budget_gbp = request.budget_amount / base_rate
+        fx_rates_from_budget = {
+            ccy: {"rate": rate / base_rate, "rate_date": fx_date_str}
+            for ccy, rate in snapshot.items()
+        }
+        fx_note = (
+            "Dated reference rates; not live transaction quotes."
+            if fx_date_str != str(_FALLBACK_DATE)
+            else "Historical fallback rates; estimates only, not current transaction quotes."
+        )
+        declared_inputs: dict[str, list[str]] = {}
+        if request.calculation_mode == "statutory":
+            for row in self._fetch_table("programme_required_inputs"):
+                if row.get("programme_id") and row.get("input_key") and row.get("required_for_exact") is not False:
+                    declared_inputs.setdefault(row["programme_id"], []).append(row["input_key"])
 
         # ── 7. Compute per-territory scenarios ─────────────────────────────
         weights = SCORE_WEIGHTS.get(request.production_priority, SCORE_WEIGHTS["full"])
@@ -130,6 +150,7 @@ class CalculatorService:
                 fx_rates_from_budget=fx_rates_from_budget,
                 weights=weights,
                 territory_profiles=territory_profiles,
+                declared_inputs=declared_inputs,
             )
             if scenario is not None:
                 territory_scenarios.append(scenario)
@@ -146,6 +167,8 @@ class CalculatorService:
             production_priority=request.production_priority,
             fx_rates_date=fx_date_str,
             territories=territory_scenarios,
+            fx_note=fx_note,
+            budget_currency_rates={ccy: rate / base_rate for ccy, rate in snapshot.items()},
         )
 
     # ── Per-territory computation ──────────────────────────────────────────
@@ -159,40 +182,151 @@ class CalculatorService:
         fx_rates_from_budget: dict[str, dict],
         weights: dict[str, float],
         territory_profiles: dict[str, dict] | None = None,
+        declared_inputs: dict[str, list[str]] | None = None,
     ) -> TerritoryScenario | None:
         rows = territory_incentives.get(territory, [])
         if not rows:
             return None
 
-        best = best_incentive(rows, request.production_format)
+        strict = request.calculation_mode == "statutory"
+        # Rebate arithmetic uses GBP and the same snapshot as display.
+        fx_rates_from_gbp = ReportValidator.rates_from_budget(
+            fx_rates_from_budget, request.budget_currency, request.budget_amount, budget_gbp,
+        )
+        if strict:
+            primary = [r for r in rows if not r.get("is_supplementary")]
+            if not primary:
+                return None
+            def within_ceiling(row: dict) -> bool:
+                cap = to_float(row.get("cap_amount"))
+                currency = (row.get("cap_currency") or "GBP").upper()
+                rate = fx_rates_from_gbp.get(currency)
+                return not cap or (rate is not None and budget_gbp <= cap / rate)
+
+            candidates = [
+                r for r in primary if within_ceiling(r)
+                and str(r.get("status") or "").lower() == "active"
+                and (
+                    not request.production_format
+                    or evaluate_format_eligibility(r, request.production_format)["verdict"] != INELIGIBLE
+                )
+            ]
+            best = best_incentive(candidates or primary, request.production_format)
+        else:
+            best = best_incentive(rows, request.production_format)
         programme_name = best.get("program_name") or best.get("program") or ""
         if not programme_name:
             return None
 
-        # Territory metadata
+        programme_id = best.get("programme_id")
+        questions: dict[str, str] = {}
+        calculation_note = None
+        if strict:
+            engine = engine_of(best)
+            required = list((declared_inputs or {}).get(programme_id) or ENGINE_REQUIRED_INPUTS.get(engine, ()))
+            # All engine-default requirements must be explicitly supplied too.
+            required = list(dict.fromkeys([*required, *ENGINE_REQUIRED_INPUTS.get(engine, ())]))
+            if all(key in CANONICAL_INPUTS for key in required):
+                questions = {key: CANONICAL_INPUTS[key] for key in required}
+            entry = next((
+                item for item in request.statutory_scenarios
+                if item.territory == territory and item.programme_id == programme_id
+            ), None)
+            supplied = {item.input_key: item.amount for item in entry.calculation_inputs} if entry else {}
+            missing_quotes = ReportValidator.programme_fx_currencies([best]) - fx_rates_from_gbp.keys()
+            corrected = None
+            if best not in candidates:
+                calculation_note = "No active programme within the budget ceiling and format constraints was identified."
+            elif not programme_id or not questions or len(questions) != len(required):
+                calculation_note = "This programme has no complete statutory input definition."
+            elif missing_quotes:
+                calculation_note = "Consistent dated FX quote unavailable for programme currency or limit."
+            elif any(supplied.get(key) is None for key in questions):
+                calculation_note = "Enter the defined qualifying expenditure for this programme."
+            elif engine == "CORE_LOWER_OF" and (
+                supplied["local_core_expenditure"] > supplied["global_core_expenditure"]
+            ):
+                calculation_note = "Local core expenditure cannot exceed global core expenditure."
+            elif engine == "MULTI_BUCKET" and sum(supplied[key] for key in required) > request.budget_amount:
+                calculation_note = "The combined statutory cost buckets exceed the total budget."
+            else:
+                # Reuse the report's statutory conversion; no scenario-spend
+                # seed, no total-budget proxy, and no input from another programme.
+                from app.modules.reports.service import ReportService
+
+                statutory = ReportService._statutory_base_for(
+                    best, {
+                        "scenario_currency": request.budget_currency,
+                        "calculation_inputs": [
+                            item.model_dump() for item in entry.calculation_inputs
+                            if item.input_key in questions
+                        ],
+                    },
+                    declared_inputs=required,
+                    resolve=resolve_statutory_qualifying_spend,
+                    budget_currency=request.budget_currency,
+                    budget_original_amount=request.budget_amount,
+                    budget_gbp=budget_gbp,
+                    fx_rates_from_budget=fx_rates_from_budget,
+                )
+                minimum = to_float(best.get("qualifying_spend_min")) or 0
+                minimum_currency = (best.get("qualifying_spend_currency") or best.get("currency") or "GBP").upper()
+                minimum_rate = fx_rates_from_gbp.get(minimum_currency)
+                if statutory is None or statutory.amount > budget_gbp:
+                    calculation_note = "The statutory base could not be resolved within the budget."
+                elif minimum > 0 and (not minimum_rate or statutory.amount < minimum / minimum_rate):
+                    calculation_note = "The supplied qualifying base does not establish the stated minimum spend."
+                else:
+                    corrected = ReportValidator._compute_corrected_rebate(
+                        best, budget_gbp, territory_incentives,
+                        production_format=request.production_format,
+                        fx_rates_from_gbp=fx_rates_from_gbp,
+                        statutory_qualifying_spend=statutory,
+                    )
+                    calculation_note = (
+                        "Conditional estimate from producer-supplied costs; eligibility and funding not verified."
+                        if corrected is not None else "Programme calculation or eligibility conditions could not be resolved."
+                    )
+            assessed = corrected is not None
+            if not assessed:
+                corrected = {
+                    "rate_gross": to_float(best.get("rate_gross")),
+                    "rate_net": to_float(best.get("rate_net")),
+                    "net_rebate": None, "qualifying_spend": None,
+                    "qualifying_spend_pct": None,
+                }
+        else:
+            # Legacy planning estimates also must not silently use an unrelated
+            # static rate for a candidate's stated monetary limit.
+            if ReportValidator.programme_fx_currencies(rows) - fx_rates_from_gbp.keys():
+                return None
+            corrected = ReportValidator._compute_corrected_rebate(
+                best, budget_gbp, territory_incentives,
+                production_format=request.production_format,
+                fx_rates_from_gbp=fx_rates_from_gbp,
+            )
+            if corrected is None:
+                return None
+            assessed = True
+
+        # All visible metadata and stacking/ranking rules follow the programme
+        # actually modelled, not the one ruled out by its budget ceiling.
+        switched_programme = corrected.get("switched_programme")
+        if switched_programme:
+            replacement = next((row for row in rows if
+                (row.get("program_name") or row.get("program")) == switched_programme), None)
+            if replacement is None:
+                return None
+            best = replacement
+
         t_obj = resolve_territory(territory)
         iso = t_obj.iso if t_obj else None
         territory_currency = best.get("currency") or TERRITORY_CURRENCY.get(territory, "GBP")
         rate_type = best.get("rate_type") or ""
 
-        # ── Rebate calculation ─────────────────────────────────────────────
-        # Resolve FX rate for rebate cap enforcement
-        rebate_cap_currency = best.get("rebate_cap_currency")
-        fx_rate_to_gbp: float | None = None
-        if rebate_cap_currency and rebate_cap_currency != "GBP":
-            fx_info = fx_rates_from_budget.get(rebate_cap_currency)
-            if fx_info and fx_info.get("rate"):
-                fx_rate_to_gbp = fx_info["rate"]
-
-        corrected = ReportValidator._compute_corrected_rebate(
-            best, budget_gbp, territory_incentives,
-            production_format=request.production_format,
-            fx_rate_to_gbp=fx_rate_to_gbp,
-        )
-        if corrected is None:
-            return None
-
-        def _display(gbp_amount: float) -> tuple[float, str]:
+        def _display(gbp_amount: float | None) -> tuple[float | None, str]:
+            if gbp_amount is None:
+                return None, "Not assessed"
             d_amount, sym, _ = budget_to_display(
                 gbp_amount, request.budget_currency, request.budget_currency,
                 request.budget_amount, budget_gbp, fx_rates_from_budget,
@@ -211,7 +345,6 @@ class CalculatorService:
             atl_budget_amount, atl_display = _display(atl_amount)
 
         rate_display = format_rate(corrected["rate_gross"], corrected["rate_net"]) or "N/A"
-        switched_programme = corrected.get("switched_programme")
         final_programme = switched_programme or programme_name
 
         # ── Currency advantage ─────────────────────────────────────────────
@@ -228,9 +361,7 @@ class CalculatorService:
                 territory_currency.upper(),
             )
         else:
-            ca_score, ca_warning = self.fx.compute_currency_advantage_score(
-                request.budget_currency, territory_currency,
-            )
+            ca_score, ca_warning = 50, "No consistent dated FX quote."
 
         fx_rate = fx_info["rate"] if fx_info else None
         fx_rate_date = fx_info.get("rate_date") if fx_info else None
@@ -254,7 +385,9 @@ class CalculatorService:
 
         vfx_stacking_note: str | None = None
 
-        if request.vfx_pct > 0:
+        if strict and request.vfx_pct > 0:
+            vfx_stacking_note = "Supplementary VFX credits require separate qualifying costs and eligibility; not added."
+        elif request.vfx_pct > 0:
             vfx_spend_gbp = budget_gbp * (request.vfx_pct / 100.0)
             supplementary_rows = [
                 r for r in rows
@@ -292,13 +425,11 @@ class CalculatorService:
                     vfx_rebate_gbp = vfx_spend_gbp * (supp_rate / 100.0)
                     vfx_uplift_value, vfx_uplift_display = _display(vfx_rebate_gbp)
 
-        # ── Net saving ─────────────────────────────────────────────────────
-        # Currency advantage value: approximate monetary benefit from FX
-        # differential. (ca_score - 50) maps to a fraction of budget.
-        ca_value_gbp = budget_gbp * (ca_score - 50) / 200.0
-
-        # (crew-cost saving component removed with day rates, 2026-07)
-        net_saving_gbp = rebate_gbp + max(ca_value_gbp, 0)
+        # ── Estimated incentive total ─────────────────────────────────────
+        # Exchange-rate denomination and a territory score are not evidence
+        # of a lower production cost or additional financing. Keep the API
+        # field for compatibility, but count only modelled eligible incentives.
+        net_saving_gbp = rebate_gbp
         if vfx_uplift_value is not None:
             # Add VFX uplift as GBP before display conversion
             vfx_uplift_gbp = budget_gbp * (request.vfx_pct / 100.0) * ((vfx_uplift_rate or 0) / 100.0)
@@ -334,7 +465,7 @@ class CalculatorService:
 
         # ── Min spend ──────────────────────────────────────────────────────
         qs_min = to_float(best.get("qualifying_spend_min"))
-        qs_currency = best.get("qualifying_spend_currency") or "GBP"
+        qs_currency = best.get("qualifying_spend_currency") or best.get("currency") or "GBP"
         min_spend: str | None = None
         if qs_min and qs_min > 0:
             sym = currency_symbol(qs_currency)
@@ -371,10 +502,17 @@ class CalculatorService:
         else:
             frs_verdict = "Verify First"
 
+        if strict:
+            bankability_label, frs, frs_verdict = "VERIFY FIRST", None, "Verify First"
+
         return TerritoryScenario(
             territory=territory,
             iso=iso,
             programme=final_programme,
+            programme_id=programme_id if strict else best.get("programme_id"),
+            calculation_status=("statutory_inputs_used" if assessed else "not_assessed") if strict else "planning_estimate",
+            calculation_note=calculation_note if strict else "Indicative budget-based planning estimate; not assessed against actual qualifying costs.",
+            statutory_questions=questions,
             rate_display=rate_display,
             rate_gross=corrected["rate_gross"],
             rate_net=corrected["rate_net"] if corrected.get("rate_net") else None,

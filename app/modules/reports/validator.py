@@ -530,6 +530,70 @@ class ReportValidator:
     }
 
     @classmethod
+    def _amount_in_gbp(
+        cls, amount: float, currency: str, fx_rates_from_gbp: dict[str, float] | None = None,
+        legacy_rate: float | None = None,
+    ) -> float | None:
+        """Convert an amount using GBP -> currency, never a budget-currency pair.
+
+        The existing fallback rates are retained for legacy callers. An unknown
+        currency must not turn a stated ceiling into an uncapped calculation.
+        """
+        import math
+
+        currency = currency.upper()
+        if currency == "GBP":
+            return amount
+        rate = (fx_rates_from_gbp or {}).get(currency)
+        if rate is None:
+            rate = legacy_rate
+        if rate is None:
+            rate = cls._REBATE_CAP_STATIC_FX.get(currency) or STATIC_FX_TO_GBP.get(currency)
+        if rate is None or not math.isfinite(rate) or rate <= 0:
+            return None
+        return amount / rate
+
+    @staticmethod
+    def programme_fx_currencies(rows: list[dict]) -> set[str]:
+        """Include currencies of every candidate's limits, not only its territory."""
+        return {
+            str(row[key]).upper()
+            for row in rows
+            for key in ("currency", "cap_currency", "qualifying_spend_cap_currency",
+                        "rebate_cap_currency", "qualifying_spend_currency")
+            if row.get(key)
+        }
+
+    @staticmethod
+    def rates_from_budget(
+        rates: dict[str, dict], budget_currency: str,
+        budget_original: float | None, budget_gbp: float,
+    ) -> dict[str, float]:
+        """Derive GBP -> X from the same budget conversion used by display."""
+        import math
+        from app.modules.fx.service import _FALLBACK_DATE
+
+        base = budget_currency.upper()
+        if not budget_original or budget_gbp <= 0:
+            return {"GBP": 1.0}
+        gbp_to_base = budget_original / budget_gbp
+        converted = {"GBP": 1.0, base: gbp_to_base}
+        for currency, info in rates.items():
+            if currency.upper() in ("GBP", base):
+                continue
+            value = _to_float(info.get("rate"))
+            if value is None or not math.isfinite(value) or value <= 0:
+                continue
+            # FXService uses identity on a missing fallback quote. A returned
+            # 1.0 on that fallback date is not evidence of currency parity.
+            if (math.isclose(value, 1.0) or math.isclose(value * gbp_to_base, 1.0)) and (
+                str(info.get("rate_date", "")) == _FALLBACK_DATE.isoformat()
+            ):
+                continue
+            converted[currency.upper()] = value * gbp_to_base
+        return converted
+
+    @classmethod
     def _compute_corrected_rebate(
         cls,
         db_row: dict,
@@ -539,6 +603,7 @@ class ReportValidator:
         project_facts: dict | None = None,
         fx_rate_to_gbp: float | None = None,
         statutory_qualifying_spend: "StatutoryQualifyingSpend | None" = None,
+        fx_rates_from_gbp: dict[str, float] | None = None,
     ) -> dict | None:
         """Compute the correct rebate for a single incentive programme,
         applying qualifying-spend caps, rate-tier thresholds, and ATL
@@ -588,7 +653,7 @@ class ReportValidator:
             # the programme actually being modelled — a PDV credit and a
             # total-spend credit do not measure the same base.
             qs_type, qualifying_spend, qualifying_spend_pct, qualifying_spend_note = (
-                cls._qualifying_spend_for(db_row, budget_gbp)
+                cls._qualifying_spend_for(db_row, budget_gbp, fx_rates_from_gbp)
             )
             if qualifying_spend is None:
                 return None
@@ -600,6 +665,7 @@ class ReportValidator:
             production_format=production_format,
             project_facts=project_facts,
             fx_rate_to_gbp=fx_rate_to_gbp,
+            fx_rates_from_gbp=fx_rates_from_gbp,
             rate_gross=rate_gross,
             rate_net=rate_net,
             qs_type=qs_type,
@@ -611,7 +677,7 @@ class ReportValidator:
 
     @classmethod
     def _qualifying_spend_for(
-        cls, row: dict, budget_gbp: float
+        cls, row: dict, budget_gbp: float, fx_rates_from_gbp: dict[str, float] | None = None,
     ) -> tuple[str, float | None, float, str | None]:
         """Qualifying spend for one programme.
 
@@ -680,11 +746,10 @@ class ReportValidator:
             qs_cap_amount = _to_float(db_row.get("qualifying_spend_cap_amount"))
             if qs_cap_amount is not None and qs_cap_amount > 0:
                 cap_ccy = (db_row.get("qualifying_spend_cap_currency") or "GBP").upper()
-                cap_in_gbp = qs_cap_amount
-                if cap_ccy != "GBP":
-                    fx = cls._REBATE_CAP_STATIC_FX.get(cap_ccy)
-                    cap_in_gbp = (qs_cap_amount / fx) if fx else None
-                if cap_in_gbp is not None and qualifying_spend > cap_in_gbp:
+                cap_in_gbp = cls._amount_in_gbp(qs_cap_amount, cap_ccy, fx_rates_from_gbp)
+                if cap_in_gbp is None:
+                    return qs_type, None, 0.0, None
+                if qualifying_spend > cap_in_gbp:
                     qualifying_spend = cap_in_gbp
                     capped_note = (
                         f"Qualifying spend is capped at "
@@ -727,6 +792,7 @@ class ReportValidator:
         # "gates untested" behaviour rather than a crash.
         project_facts: dict | None = None,
         fx_rate_to_gbp: float | None,
+        fx_rates_from_gbp: dict[str, float] | None = None,
         rate_gross: float | None,
         rate_net: float | None,
         qs_type: str,
@@ -774,9 +840,14 @@ class ReportValidator:
         # continuing with the original programme would quote a rate the budget
         # has already ruled out. So it declines, leaving the territory without a
         # figure and with a reason.
-        capped_out = (
-            cap_amount is not None and cap_amount > 0 and budget_gbp > cap_amount
-        )
+        cap_amount_gbp = None
+        if cap_amount is not None and cap_amount > 0:
+            cap_amount_gbp = cls._amount_in_gbp(
+                cap_amount, db_row.get("cap_currency") or "GBP", fx_rates_from_gbp,
+            )
+            if cap_amount_gbp is None:
+                return None
+        capped_out = cap_amount_gbp is not None and budget_gbp > cap_amount_gbp
         if statutory_base and capped_out:
             return None
         if capped_out:
@@ -786,13 +857,26 @@ class ReportValidator:
             # Exclude supplementary credits (e.g. VFX Expenditure Credit) — these
             # apply only to a subset of spend and must not be used as a full-budget
             # replacement when the primary programme is capped out.
+            def within_ceiling(row: dict) -> bool:
+                amount = _to_float(row.get("cap_amount"))
+                if amount is None or amount <= 0:
+                    return True
+                limit = cls._amount_in_gbp(
+                    amount, row.get("cap_currency") or "GBP", fx_rates_from_gbp,
+                )
+                return limit is not None and budget_gbp <= limit
+
             alternatives = [
                 r for r in alt_rows
                 if _prog_name(r) != _prog_name(db_row)
-                and (_to_float(r.get("cap_amount")) is None or (_to_float(r.get("cap_amount")) or 0) >= budget_gbp)
+                and within_ceiling(r)
                 and not _is_zero_rate(r.get("rate_gross"), r.get("rate_net"))
                 and not r.get("is_supplementary")
+                and not non_entitlement_mechanism(r)
+                and (r.get("status") or "active").lower() == "active"
             ]
+            if not alternatives:
+                return None
             if alternatives:
                 alt = _best_incentive(alternatives, production_format, project_facts)
                 switched_programme = _prog_name(alt)
@@ -814,9 +898,12 @@ class ReportValidator:
                         f"{switched_programme}"
                     )
                 # Use the alternative programme's rates
-                rate_gross = _to_float(alt.get("rate_gross")) or rate_gross
-                rate_net = _to_float(alt.get("rate_net")) or rate_net
+                rate_gross = _to_float(alt.get("rate_gross"))
+                rate_net = _to_float(alt.get("rate_net"))
                 rate_tier_raw = alt.get("rate_tier_json")
+                # The replacement passed its own ceiling; never use the
+                # rejected programme's ceiling to suppress its rate tiers.
+                cap_amount_gbp = None
 
                 # PROD-FIX-007 — recompute qualifying spend against the
                 # replacement programme's own basis, not just its cap
@@ -826,7 +913,7 @@ class ReportValidator:
                 # programme's base across the switch models a rate against the
                 # wrong denominator.
                 alt_qs_type, alt_spend, alt_pct, alt_note = (
-                    cls._qualifying_spend_for(alt, budget_gbp)
+                    cls._qualifying_spend_for(alt, budget_gbp, fx_rates_from_gbp)
                 )
                 if alt_spend is None:
                     # The replacement needs a sourced share the dataset lacks.
@@ -843,7 +930,7 @@ class ReportValidator:
         # calculate a blended rate
         effective_rate_gross = rate_gross or 0
         effective_rate_net = rate_net or 0
-        if rate_tier_raw and (cap_amount is None or cap_amount == 0 or budget_gbp <= (cap_amount or 0)):
+        if rate_tier_raw and (cap_amount_gbp is None or budget_gbp <= cap_amount_gbp):
             try:
                 tiers = (
                     _json.loads(rate_tier_raw)
@@ -1011,15 +1098,14 @@ class ReportValidator:
         rebate_cap_raw = _to_float(active_row.get("rebate_cap_amount"))
         if rebate_cap_raw and rebate_cap_raw > 0:
             cap_currency = (active_row.get("rebate_cap_currency") or "GBP").upper()
-            if cap_currency == "GBP":
-                cap_gbp: float | None = rebate_cap_raw
-            elif fx_rate_to_gbp and fx_rate_to_gbp > 0:
-                cap_gbp = rebate_cap_raw / fx_rate_to_gbp
-            else:
-                fallback = cls._REBATE_CAP_STATIC_FX.get(cap_currency)
-                cap_gbp = (rebate_cap_raw / fallback) if fallback else None
-
-            if cap_gbp is not None and gross_rebate > cap_gbp:
+            cap_gbp = cls._amount_in_gbp(
+                rebate_cap_raw, cap_currency, fx_rates_from_gbp,
+                # Legacy single-rate callers only know the ORIGINAL cap currency.
+                legacy_rate=fx_rate_to_gbp if alt is None else None,
+            )
+            if cap_gbp is None:
+                return None
+            if max(gross_rebate, net_rebate) > cap_gbp:
                 cap_sym = _currency_symbol(cap_currency)
                 rebate_cap_note = (
                     f"Rebate capped at {cap_sym}"
@@ -1042,7 +1128,7 @@ class ReportValidator:
                     net_rebate = cap_gbp * (effective_rate_net / effective_rate_gross)
                 else:
                     net_rebate = cap_gbp
-                gross_rebate = cap_gbp
+                gross_rebate = min(gross_rebate, cap_gbp)
 
         result: dict = {
             "qualifying_spend": qualifying_spend,

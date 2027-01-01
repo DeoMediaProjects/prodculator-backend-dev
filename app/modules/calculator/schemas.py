@@ -1,18 +1,28 @@
 """What-If Calculator request / response schemas."""
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from app.modules.reports.schemas import ScenarioCalculationInput
+import math
 from typing import Literal
+
+
+class CalculatorStatutoryScenario(BaseModel):
+    """Producer costs for one specific programme, in the request budget currency."""
+
+    territory: str = Field(min_length=1, max_length=120)
+    programme_id: str = Field(min_length=1, max_length=160)
+    calculation_inputs: list[ScenarioCalculationInput] = Field(default_factory=list, max_length=32)
 
 
 class ScenarioRequest(BaseModel):
     budget_amount: float = Field(
-        ..., gt=0, le=100_000_000,
+        ..., gt=0, le=100_000_000_000,
         description="Production budget in budget_currency",
     )
     budget_currency: Literal[
         "GBP", "USD", "EUR", "ZAR", "CAD", "AUD",
-        "NGN", "HUF", "CZK", "MAD", "NZD", "RON", "RSD",
+        "NGN", "HUF", "CZK", "MAD", "NZD", "RON", "RSD", "KRW",
     ] = "GBP"
     vfx_pct: float = Field(
         0, ge=0, le=100,
@@ -28,6 +38,36 @@ class ScenarioRequest(BaseModel):
         None,
         description="Filter to specific territories (null = all covered)",
     )
+    calculation_mode: Literal["planning", "statutory"] = "planning"
+    statutory_scenarios: list[CalculatorStatutoryScenario] = Field(
+        default_factory=list, max_length=100,
+    )
+
+    @model_validator(mode="after")
+    def validate_statutory_scenarios(self):
+        if self.budget_currency != "KRW" and self.budget_amount > 100_000_000:
+            raise ValueError("Budget exceeds the supported currency limit")
+        seen = set()
+        for scenario in self.statutory_scenarios:
+            key = (scenario.territory, scenario.programme_id)
+            if key in seen:
+                raise ValueError("Duplicate territory/programme scenario")
+            seen.add(key)
+            keys = set()
+            for entry in scenario.calculation_inputs:
+                if entry.input_key in keys:
+                    raise ValueError("Duplicate statutory input")
+                keys.add(entry.input_key)
+                if entry.programme_id not in (None, scenario.programme_id):
+                    raise ValueError("Statutory input belongs to a different programme")
+                if entry.currency not in (None, self.budget_currency):
+                    raise ValueError("Statutory inputs must use the budget currency")
+                if entry.amount is not None and (
+                    not math.isfinite(entry.amount) or entry.amount > self.budget_amount
+                ):
+                    raise ValueError("Statutory input must be finite and within the total budget")
+        return self
+
     # DEPRECATED (2026-07): crew day-rates were removed from platform scope, so
     # the crew-cost baseline no longer affects scoring. Accepted and ignored to
     # keep older clients working.
@@ -41,15 +81,19 @@ class TerritoryScenario(BaseModel):
     territory: str
     iso: str | None = None
     programme: str
+    programme_id: str | None = None
+    calculation_status: Literal["planning_estimate", "statutory_inputs_used", "not_assessed"] = "planning_estimate"
+    calculation_note: str | None = None
+    statutory_questions: dict[str, str] = Field(default_factory=dict)
     rate_display: str
     rate_gross: float | None = None
     rate_net: float | None = None
     rate_type: str | None = None
-    estimated_rebate: float
+    estimated_rebate: float | None
     estimated_rebate_display: str
-    qualifying_spend: float
+    qualifying_spend: float | None
     qualifying_spend_display: str
-    qualifying_spend_pct: float
+    qualifying_spend_pct: float | None
     atl_deduction: float | None = None
     atl_deduction_display: str | None = None
     currency_advantage_score: int
@@ -64,7 +108,7 @@ class TerritoryScenario(BaseModel):
     crew_depth_tier: str | None = None
     infrastructure_score: int | None = None
     infrastructure_tier: str | None = None
-    net_saving: float
+    net_saving: float | None
     net_saving_display: str
     payment_timeline: str | None = None
     min_spend: str | None = None
@@ -93,3 +137,5 @@ class ScenarioResponse(BaseModel):
     production_priority: str
     fx_rates_date: str | None = None
     territories: list[TerritoryScenario]
+    fx_note: str | None = None
+    budget_currency_rates: dict[str, float] = Field(default_factory=dict)
