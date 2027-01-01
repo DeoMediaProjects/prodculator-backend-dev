@@ -118,6 +118,7 @@ PATCHES = {
         "Use standard 32% subject to actual eligible costs, certification and limits. "
         "Do not automatically add Scéal or VFX uplift. Older certificates may have a lower cap.",
         rate_gross=32.0, rate_net=32.0, net_rate_pct=32.0,
+        qs_engine_type="ELIGIBLE_LOCAL_SPEND",
         qualifying_spend_type="local_spend", qualifying_spend_cap_pct=80.0,
         qualifying_spend_cap_amount=125000000.0, qualifying_spend_cap_currency="EUR",
         qualifying_spend_min=125000.0, qualifying_spend_currency="EUR",
