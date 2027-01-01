@@ -174,3 +174,85 @@ def test_currency_score_cannot_create_additional_cash_saving():
     assert result.estimated_rebate == 30_000
     assert result.net_saving == result.estimated_rebate
     assert result.net_saving_display == result.estimated_rebate_display
+
+
+class _NonGbpFX(_FakeFX):
+    def convert_budget(self, amount: float, from_currency: str, to_currency: str):
+        return {
+            "converted": amount / 2, "rate": 0.5, "rate_date": "2026-12-01",
+            "from_currency": from_currency, "to_currency": to_currency,
+        }
+
+    def get_rates_batch(self, _base: str, targets: list[str]):
+        # USD->HUF = 10; GBP->HUF = 20. USD->CAD = 0.75; GBP->CAD = 1.5.
+        rates = {"HUF": 10.0, "CAD": 0.75, "USD": 1.0, "GBP": 0.5}
+        return {target: (rates[target], date(2026, 12, 1)) for target in targets}
+
+
+def test_calculator_foreign_currency_rebate_cap_uses_gbp_cross_rate():
+    programme = {**_incentive(), "rebate_cap_amount": 100_000, "rebate_cap_currency": "HUF"}
+    db = _FakeDB({"incentive_programs": [programme], "territory_profiles": []})
+    service = CalculatorService(db, db.settings)
+    service.fx = _NonGbpFX()
+    result = service.compute_scenario(
+        ScenarioRequest(budget_amount=100_000, budget_currency="USD", territories=["Hungary"])
+    ).territories[0]
+    # HUF100k = GBP5k = USD10k. The previous wrong GBP rate yielded USD20k.
+    assert result.estimated_rebate == 10_000
+    assert result.net_saving == 10_000
+
+
+def test_programme_switch_uses_replacement_cap_rate_and_metadata():
+    original = {
+        **_incentive(), "program": "Capped programme", "rate_gross": 50,
+        "rate_net": 40, "cap_amount": 600_000, "cap_currency": "HUF",
+        "payment_timeline_notes": "Old timeline", "qualifying_spend_min": 90_000,
+    }
+    alternate = {
+        **_incentive(), "program": "Replacement programme", "rate_gross": 20,
+        "rate_net": None, "rate_type": "cash_rebate", "rebate_cap_amount": 9_000,
+        "rebate_cap_currency": "CAD", "payment_timeline_notes": "New timeline",
+        "qualifying_spend_min": 300, "qualifying_spend_currency": "CAD",
+    }
+    db = _FakeDB({"incentive_programs": [original, alternate], "territory_profiles": []})
+    service = CalculatorService(db, db.settings)
+    service.fx = _NonGbpFX()
+    result = service.compute_scenario(
+        ScenarioRequest(budget_amount=100_000, budget_currency="USD", territories=["Hungary"])
+    ).territories[0]
+    assert result.programme == "Replacement programme"
+    assert result.rate_gross == 20
+    assert result.rate_net is None
+    assert result.rate_type == "cash_rebate"
+    assert result.payment_timeline == "New timeline"
+    assert result.min_spend == "C$300 minimum"
+    assert result.cap == "C$9K per project"
+    assert result.estimated_rebate == 12_000
+
+
+def test_unknown_foreign_cap_refuses_instead_of_returning_uncapped_rebate():
+    from app.modules.reports.validator import ReportValidator
+
+    row = {**_incentive(), "rebate_cap_amount": 5_000, "rebate_cap_currency": "XXX"}
+    assert ReportValidator._compute_corrected_rebate(row, 100_000, {"Hungary": [row]}) is None
+
+
+def test_budget_ceiling_foreign_currency_without_alternative_refuses():
+    from app.modules.reports.validator import ReportValidator
+
+    row = {**_incentive(), "cap_amount": 100_000, "cap_currency": "HUF"}
+    assert ReportValidator._compute_corrected_rebate(
+        row, 10_000, {"Hungary": [row]}, fx_rates_from_gbp={"HUF": 20.0}
+    ) is None
+
+
+def test_foreign_qualifying_spend_ceiling_uses_same_quote():
+    from app.modules.reports.validator import ReportValidator
+
+    row = {**_incentive(), "qualifying_spend_cap_amount": 60_000,
+           "qualifying_spend_cap_currency": "HUF"}
+    result = ReportValidator._compute_corrected_rebate(
+        row, 100_000, {"Hungary": [row]}, fx_rates_from_gbp={"HUF": 20.0}
+    )
+    assert result["qualifying_spend"] == 3_000
+    assert result["net_rebate"] == 900
