@@ -201,6 +201,22 @@ class CalculatorService:
                 cap = to_float(row.get("cap_amount"))
                 currency = (row.get("cap_currency") or "GBP").upper()
                 rate = fx_rates_from_gbp.get(currency)
+                if row.get("programme_id") == "GB_IFTC" and row.get("cap_basis") == "core_costs":
+                    # Total budget is not the statutory ceiling. Let the producer
+                    # supply the core costs, then select AVEC if they exceed it.
+                    scenario = next((
+                        item for item in request.statutory_scenarios
+                        if item.territory == territory and item.programme_id == row.get("programme_id")
+                    ), None)
+                    core = next((
+                        item.amount for item in scenario.calculation_inputs
+                        if item.input_key == "global_core_expenditure"
+                    ), None) if scenario else None
+                    return not cap or (
+                        rate is not None and (
+                            core is None or core * budget_gbp / request.budget_amount <= cap / rate
+                        )
+                    )
                 return not cap or (rate is not None and budget_gbp <= cap / rate)
 
             candidates = [
