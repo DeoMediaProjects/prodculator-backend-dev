@@ -11,6 +11,7 @@ import io
 import pytest
 from PIL import Image
 
+from app.modules.auth import logo as logo_module
 from app.modules.auth.logo import LogoRejected, logo_path, normalise_logo
 
 
@@ -62,6 +63,53 @@ class TestRejected:
     def test_truncated_image_is_rejected(self):
         with pytest.raises(LogoRejected):
             normalise_logo(_image_bytes("PNG")[:40])
+
+    def test_pixel_cap_is_enforced_before_verify(self, monkeypatch):
+        from PIL.PngImagePlugin import PngImageFile
+
+        monkeypatch.setattr(logo_module, "MAX_PIXELS", 1000)
+        raw = _image_bytes("PNG", (40, 26))
+
+        def forbidden_verify(_self):
+            pytest.fail("Oversized images must not reach verification")
+
+        monkeypatch.setattr(PngImageFile, "verify", forbidden_verify)
+        with pytest.raises(LogoRejected, match="too many pixels"):
+            normalise_logo(raw)
+
+    def test_exact_pixel_cap_is_allowed_without_changing_global_limit(self, monkeypatch):
+        monkeypatch.setattr(logo_module, "MAX_PIXELS", 1000)
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 10_000)
+        out = normalise_logo(_image_bytes("PNG", (40, 25)))
+        assert Image.open(io.BytesIO(out)).size == (40, 25)
+        assert Image.MAX_IMAGE_PIXELS == 10_000
+
+    def test_disallowed_tiff_parser_is_not_selected(self, monkeypatch):
+        raw = _image_bytes("TIFF", (32, 32))
+        original_open = Image.open
+        calls = []
+
+        def guarded_open(*args, **kwargs):
+            calls.append(kwargs.get("formats"))
+            return original_open(*args, **kwargs)
+
+        monkeypatch.setattr(Image, "open", guarded_open)
+        with pytest.raises(LogoRejected):
+            normalise_logo(raw)
+        assert calls == [["JPEG", "PNG", "WEBP"]]
+
+    def test_both_passes_restrict_image_formats(self, monkeypatch):
+        raw = _image_bytes("PNG")
+        original_open = Image.open
+        calls = []
+
+        def guarded_open(*args, **kwargs):
+            calls.append(kwargs.get("formats"))
+            return original_open(*args, **kwargs)
+
+        monkeypatch.setattr(Image, "open", guarded_open)
+        assert normalise_logo(raw).startswith(b"\x89PNG")
+        assert calls == [["JPEG", "PNG", "WEBP"], ["JPEG", "PNG", "WEBP"]]
 
 
 class TestPayloadStripping:

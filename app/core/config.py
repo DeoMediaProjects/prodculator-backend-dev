@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import urlparse
 
 from pydantic import field_validator, model_validator
@@ -260,6 +261,12 @@ class Settings(BaseSettings):
     # answer tokens only, and Gemini spends part of the same allowance on
     # thought tokens. 2.0 keeps the answer budget intact with room to think.
     GEMINI_MAX_TOKENS_MULTIPLIER: float = 2.0
+
+    # Explicit exclusive mode for deployments that must not contact Anthropic/OpenAI.
+    # Set on BOTH the API and report worker. Unknown modes fail Settings validation.
+    # Legacy is the compatibility default; the Prodculator production rollout
+    # must explicitly select gemini_only before enabling the updated UI notice.
+    LLM_PROVIDER_MODE: Literal["legacy", "gemini_only"] = "legacy"
 
     # Order the fallback providers are tried in after Anthropic fails, as a
     # comma-separated list of "openai" and "gemini". Unconfigured providers are
