@@ -1,7 +1,7 @@
 """What-If Calculator API endpoints."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings, get_settings
@@ -63,6 +63,8 @@ async def compute_scenario(
       serves the public /what-if lead magnet.
     - Professional and above: the full scenario.
     """
+    if request.calculation_mode == "statutory" and not _has_full_access(user):
+        raise HTTPException(status_code=403, detail="Statutory scenarios require Professional access")
     service = CalculatorService(supabase, settings)
     # compute_scenario is synchronous and does network and database work. Called
     # directly from an async endpoint it blocks the event loop, so one slow
