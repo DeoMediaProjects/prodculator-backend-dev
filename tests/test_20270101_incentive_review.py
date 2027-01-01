@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 
+from app.modules.reports.stacking import resolve_stacking
 from app.modules.reports.statutory_calculation import resolve_statutory_qualifying_spend
 from app.modules.reports.validator import ReportValidator
 
@@ -62,15 +63,86 @@ def test_iftc_core_boundary(review, global_core, local, expected):
         assert result["net_rebate"] == pytest.approx(expected)
 
 
-def test_ireland_standard_numeric_expenditure_cap(review):
-    row = _row(review, "Ireland", "Section 481 Tax Credit", status="active",
-               rate_type="tax_credit")
-    result = ReportValidator._compute_corrected_rebate(
-        row, 200_000_000, {"Ireland": [row]}, fx_rates_from_gbp={"GBP": 1.0, "EUR": 1.25},
+@pytest.mark.parametrize(
+    "local,total,budget,expected",
+    [(100_000, 200_000, 200_000, 32_000),
+     (99_999, 200_000, 200_000, None),
+     (100_000, 199_999, 200_000, None),
+     (900_000, 1_000_000, 1_000_000, 256_000),
+     (2_000_000, 1_000_000, 2_000_000, None),
+     (100_000, 300_000, 299_999, None),
+     (150_000_000, 200_000_000, 200_000_000, 17_920_000)],
+)
+def test_ireland_standard_statutory_base(review, local, total, budget, expected):
+    row = _row(review, "Ireland", "Section 481 Tax Credit", status="active", rate_type="tax_credit")
+    base = resolve_statutory_qualifying_spend(
+        row, {"calculation_inputs": [
+            {"input_key": "eligible_local_spend", "amount": local},
+            {"input_key": "qualified_production_expenditure", "amount": total},
+        ]}, absolute_cap=100_000_000,
     )
-    assert result["qualifying_spend"] == pytest.approx(100_000_000)
-    assert result["net_rebate"] == pytest.approx(32_000_000)
+    result = ReportValidator._compute_corrected_rebate(
+        row, budget, {"Ireland": [row]}, statutory_qualifying_spend=base,
+        fx_rates_from_gbp={"GBP": 1.0, "EUR": 1.25},
+    )
+    if expected is None:
+        assert result is None
+    else:
+        assert result["net_rebate"] == pytest.approx(expected)
     assert row["rebate_cap_amount"] is None
+
+
+def test_ireland_no_budget_proxy_or_scenario_seed(review):
+    row = _row(review, "Ireland", "Section 481 Tax Credit", status="active", rate_type="tax_credit")
+    assert resolve_statutory_qualifying_spend(
+        row, {"scenario_spend": 1_000_000, "scenario_spend_source": "user_entered",
+              "production_budget": 2_000_000},
+    ) is None
+    assert ReportValidator._compute_corrected_rebate(
+        row, 2_000_000, {"Ireland": [row]}, fx_rates_from_gbp={"GBP": 1, "EUR": 1.25},
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "local,vfx,fmt,estimate,gross",
+    [(600_000, 200_000, "feature", True, 214_000),
+     (900_000, 200_000, "feature", True, 316_000),
+     (900_000, 50_000, "feature", True, 291_500),
+     (900_000, 200_000, "feature", False, 272_000),
+     (900_000, 200_000, "animation", True, 312_000),
+     (900_000, 0, "feature", True, 272_000),
+     (900_000, 950_000, "feature", True, None)],
+)
+def test_uk_vfx_not_double_counted(review, local, vfx, fmt, estimate, gross):
+    row = _row(review, "United Kingdom", "UK Audio-Visual Expenditure Credit (AVEC)",
+               programme_id="GB_AVEC", qs_engine_type="CORE_LOWER_OF",
+               rate_gross=34.0, rate_net=25.5, rate_type="tax_credit")
+    base = resolve_statutory_qualifying_spend(
+        row, {"calculation_inputs": [
+            {"input_key": "local_core_expenditure", "amount": local},
+            {"input_key": "global_core_expenditure", "amount": 1_000_000},
+            {"input_key": "vfx_expenditure", "amount": vfx},
+        ]},
+    )
+    if gross is None:
+        assert base is None
+        return
+    result = ReportValidator._compute_corrected_rebate(
+        row, 1_000_000, {"United Kingdom": [row]}, production_format=fmt,
+        statutory_qualifying_spend=base, allow_uk_vfx_estimate=estimate,
+        fx_rates_from_gbp={"GBP": 1},
+    )
+    assert result["gross_rebate"] == pytest.approx(gross)
+    assert result["net_rebate"] == pytest.approx(gross * .75)
+
+
+def test_uk_vfx_is_not_an_independent_full_additive_credit(review):
+    standard = _row(review, "United Kingdom", "UK Audio-Visual Expenditure Credit (AVEC)",
+                    programme_id="GB_AVEC")
+    vfx = _row(review, "United Kingdom", "UK VFX Expenditure Credit (Uplift)")
+    relationship = resolve_stacking(standard, vfx)
+    assert relationship["stacks"] is False
+    assert "less ordinary AVEC" in relationship["note"]
 
 
 def test_enhancements_do_not_enter_automatic_totals(review):
