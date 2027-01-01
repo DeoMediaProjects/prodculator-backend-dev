@@ -292,13 +292,11 @@ class CalculatorService:
                     vfx_rebate_gbp = vfx_spend_gbp * (supp_rate / 100.0)
                     vfx_uplift_value, vfx_uplift_display = _display(vfx_rebate_gbp)
 
-        # ── Net saving ─────────────────────────────────────────────────────
-        # Currency advantage value: approximate monetary benefit from FX
-        # differential. (ca_score - 50) maps to a fraction of budget.
-        ca_value_gbp = budget_gbp * (ca_score - 50) / 200.0
-
-        # (crew-cost saving component removed with day rates, 2026-07)
-        net_saving_gbp = rebate_gbp + max(ca_value_gbp, 0)
+        # ── Estimated incentive total ─────────────────────────────────────
+        # Exchange-rate denomination and a territory score are not evidence
+        # of a lower production cost or additional financing. Keep the API
+        # field for compatibility, but count only modelled eligible incentives.
+        net_saving_gbp = rebate_gbp
         if vfx_uplift_value is not None:
             # Add VFX uplift as GBP before display conversion
             vfx_uplift_gbp = budget_gbp * (request.vfx_pct / 100.0) * ((vfx_uplift_rate or 0) / 100.0)
