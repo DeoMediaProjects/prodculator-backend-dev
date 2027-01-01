@@ -246,6 +246,22 @@ class StatutoryQualifyingSpend:
         return " ".join(self.notes) if self.notes else None
 
 
+def is_irish_section_481(row: dict[str, Any]) -> bool:
+    return (
+        row.get("territory") == "Ireland"
+        and (row.get("program") or row.get("program_name")) == "Section 481 Tax Credit"
+        and row.get("qs_engine_type") == "ELIGIBLE_LOCAL_SPEND"
+    )
+
+
+def programme_required_inputs(
+    row: dict[str, Any], declared: tuple[str, ...] | list[str] | None = None,
+) -> tuple[str, ...]:
+    if is_irish_section_481(row):
+        return ("eligible_local_spend", "qualified_production_expenditure")
+    return tuple(declared) if declared is not None else ENGINE_REQUIRED_INPUTS.get(engine_of(row), ())
+
+
 def engine_of(row: dict[str, Any]) -> str:
     """The programme's declared calculation engine, or the empty string.
 
@@ -317,8 +333,10 @@ def resolve_statutory_qualifying_spend(
         return None
 
     supplied = supplied_inputs(scenario)
-    supplied, seeded = seed_spend_from_scenario(engine, scenario, supplied)
-    if missing_required_inputs(engine, supplied, declared_inputs):
+    seeded: tuple[str, ...] = ()
+    if not is_irish_section_481(row):
+        supplied, seeded = seed_spend_from_scenario(engine, scenario, supplied)
+    if missing_required_inputs(engine, supplied, programme_required_inputs(row, declared_inputs)):
         return None
 
     notes: list[str] = []
@@ -328,7 +346,21 @@ def resolve_statutory_qualifying_spend(
     # ── The base, by engine ──────────────────────────────────────────────────
     cap_pct = _to_float(row.get("qualifying_spend_cap_pct"))
 
-    if engine == "CORE_LOWER_OF":
+    if is_irish_section_481(row):
+        # Revenue Section 481: the lower of eligible Irish expenditure and
+        # 80% of total qualifying production cost, subject to a separate cap.
+        local = resolve_statutory_amount(supplied.get("eligible_local_spend"))
+        total = resolve_statutory_amount(supplied.get("qualified_production_expenditure"))
+        if local is None or total is None or local > total:
+            return None
+        used = {"eligible_local_spend": local, "qualified_production_expenditure": total}
+        amount = min(local, 0.8 * total)
+        if amount < local:
+            cap_applied = "percentage_of_global_core"
+        notes.append("Section 481: lower of eligible Irish expenditure and 80% of total production cost.")
+        cap_pct = None
+
+    elif engine == "CORE_LOWER_OF":
         # The UK AVEC model: qualifying spend is the lower of local core
         # expenditure and a stated percentage of global core expenditure. The
         # percentage is part of the statutory formula here, not a separate cap
@@ -369,6 +401,14 @@ def resolve_statutory_qualifying_spend(
                 "recorded, so it has not been applied."
             )
         cap_pct = None  # consumed by the formula above
+
+        # Optional specialist base is a subset of the explicitly supplied
+        # UK core costs. Never infer it from a budget percentage.
+        if row.get("programme_id") == "GB_AVEC" and supplied.get("vfx_expenditure") is not None and not seeded:
+            vfx = resolve_statutory_amount(supplied.get("vfx_expenditure"))
+            if vfx is None or vfx > local:
+                return None
+            used["vfx_expenditure"] = vfx
 
     elif engine == "MULTI_BUCKET":
         # The buckets are programme-specific and arrive through declared_inputs.
