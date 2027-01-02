@@ -48,7 +48,9 @@ from app.modules.reports.helpers import (
     NON_ENTITLEMENT_ENGINES,
     mechanism_no_figure_reason,
 )
-from app.modules.reports.statutory_calculation import seed_spend_from_scenario
+from app.modules.reports.statutory_calculation import (
+    engine_of, is_irish_section_481, programme_required_inputs, seed_spend_from_scenario,
+)
 
 #: Reader-facing label per status. Written for a producer rather than an
 #: engineer: the status name is a contract term, the label is what appears on the
@@ -98,7 +100,7 @@ def _is_suspended(db_row: dict[str, Any]) -> bool:
 
 
 def _engine_of(db_row: dict[str, Any]) -> str:
-    return str(db_row.get("qs_engine_type") or "").strip().upper()
+    return engine_of(db_row)
 
 
 def _supplied_inputs(scenario: dict[str, Any] | None) -> dict[str, Any]:
@@ -242,10 +244,10 @@ def resolve_calculation_status(
     # ``statutory_calculation`` then declined to, the report would carry a
     # status promising a figure beside a chart that has none.
     seeded: tuple[str, ...] = ()
-    if engine:
+    if engine and not is_irish_section_481(db_row):
         supplied, seeded = seed_spend_from_scenario(engine, scenario, supplied)
     missing = (
-        missing_required_inputs(engine, supplied, declared_inputs) if engine else []
+        missing_required_inputs(engine, supplied, programme_required_inputs(db_row, declared_inputs)) if engine else []
     )
     if missing:
         named = ", ".join(key.replace("_", " ") for key in missing)

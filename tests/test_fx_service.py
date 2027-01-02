@@ -75,3 +75,12 @@ def test_fallback_warning_is_throttled_for_same_pair(monkeypatch):
     service._fallback_rate("GBP", "EUR")
 
     assert len(warning_messages) == 1
+
+
+def test_nominal_currency_units_do_not_change_advantage_score():
+    service = FXService(SimpleNamespace())
+    for rate, target in [(0.75, "USD"), (1.18, "EUR"), (2085.0, "NGN")]:
+        score, warning = service.score_from_rate(rate, "GBP", target)
+        assert score == 50
+        assert warning and "nominal exchange rate" in warning
+    assert service.score_from_rate(1.0, "GBP", "GBP") == (50, None)

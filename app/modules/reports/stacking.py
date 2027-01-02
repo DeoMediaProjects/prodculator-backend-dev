@@ -171,6 +171,25 @@ def resolve_stacking(
         supplementary_name or (supplementary_row or {}).get("program") or ""
     ).strip()
 
+    # Standard UK AVEC and the additional UK VFX credit interact in one
+    # statutory calculation. They are not two full additive rebates.
+    if (
+        (primary_row or {}).get("programme_id") == "GB_AVEC"
+        and supplementary == "UK VFX Expenditure Credit (Uplift)"
+    ):
+        return {
+            "relationship": UNKNOWN,
+            "primary": primary,
+            "supplementary": supplementary,
+            "evidence": "HMRC: deduct ordinary AVEC already attributable to eligible VFX expenditure.",
+            "note": (
+                "UK VFX is conditional at final claim: 39% of eligible UK VFX costs "
+                "less ordinary AVEC already attributable to them, with no 80% cap on VFX. "
+                "No separate full 39% may be added to standard AVEC."
+            ),
+            "stacks": False,
+        }
+
     primary_tokens = _tokens(primary)
     supplementary_tokens = _tokens(supplementary)
 
